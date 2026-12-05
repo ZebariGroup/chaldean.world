@@ -7,12 +7,13 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "lint": "eslint .",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "audio:sample": "node scripts/generate-audio.mjs --sample",
+    "audio:all": "node scripts/generate-audio.mjs"
   },
   "dependencies": {
-    "@supabase/supabase-js": "^2.86.2",
-    "lamejs": "^1.2.1",
-    "mp3-mediarecorder": "^4.0.5",
+    "@supabase/supabase-js": "^2.86.0",
+    "lucide-react": "^1.88.0",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
     "react-router-dom": "^7.9.6"
@@ -31,7 +32,6 @@
     "tailwindcss": "^3.4.18",
     "typescript": "~5.6.2",
     "typescript-eslint": "^8.18.2",
-    "vercel": "^48.12.1",
     "vite": "^6.0.5",
     "vite-plugin-pwa": "^1.2.0"
   }

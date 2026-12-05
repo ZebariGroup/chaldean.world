@@ -1,329 +1,343 @@
 import { useState, useMemo } from 'react';
-import { useProgress } from '../context/ProgressContext';
-import { dictionaryData } from '../data/dictionary';
 import { Link } from 'react-router-dom';
+import {
+  RotateCcw,
+  AlertTriangle,
+  CheckCircle2,
+  ArrowLeft,
+  BookOpen,
+  Sparkles,
+  Trash2,
+} from 'lucide-react';
+import { useProgress } from '../context/ProgressContext';
+import { useTheme } from '../context/ThemeContext';
+import { dictionaryData, resolveWordByLegacyOrId } from '../data/dictionary';
+import { formatSyllables } from '../utils/phonetics';
+import AudioButton from '../components/AudioButton';
+import type { DictionaryWord } from '../types';
 
 export default function Review() {
-  const { 
-    getWordsToReview, 
+  const {
+    getWordsToReview,
     updateWordReview,
+    previewReviewInterval,
     incorrectAnswers,
     clearIncorrectAnswers,
-    preferences,
+    wordReviews,
   } = useProgress();
+  const { showScript } = useTheme();
 
-  const [reviewMode, setReviewMode] = useState<'srs' | 'incorrect' | null>(null);
-  const [currentIndex, setCurrentIndex] = useState(0);
-  const [showAnswer, setShowAnswer] = useState(false);
-  const [reviewComplete, setReviewComplete] = useState(false);
+  const [mode, setMode] = useState<'srs' | 'mistakes' | null>(null);
+  const [index, setIndex] = useState(0);
+  const [revealed, setRevealed] = useState(false);
+  const [done, setDone] = useState(false);
 
-  const wordsToReview = useMemo(() => {
-    if (reviewMode === 'srs') {
-      const wordIds = getWordsToReview();
-      return wordIds.map(id => {
-        // Try matching with categories format first (new format)
-        let word = dictionaryData.find(w => `${w.word}-${w.categories.join('-')}` === id);
-        // If not found, try matching just the word (for backward compatibility with old "word-vocab" format)
-        if (!word) {
-          const wordOnly = id.replace(/-vocab$/, '').replace(/-\w+$/, '');
-          word = dictionaryData.find(w => w.word === wordOnly);
-        }
-        return word ? { word, originalId: id } : null;
-      }).filter(Boolean) as Array<{ word: typeof dictionaryData[0], originalId: string }>;
-    } else if (reviewMode === 'incorrect') {
-      // Get unique words from incorrect answers
-      const uniqueWords = new Set(incorrectAnswers.map(a => a.question));
-      return Array.from(uniqueWords).map(q => {
-        // Try to find the word in dictionary by matching question text
-        const word = dictionaryData.find(w => 
-          q.includes(w.word) || q.includes(w.translation)
+  const dueWordIds = getWordsToReview();
+
+  const deck = useMemo<DictionaryWord[]>(() => {
+    if (mode === 'srs') {
+      return dueWordIds
+        .map((id) => resolveWordByLegacyOrId(id))
+        .filter((w): w is DictionaryWord => Boolean(w));
+    }
+    if (mode === 'mistakes') {
+      const unique = new Map<string, DictionaryWord>();
+      for (const item of incorrectAnswers) {
+        const match = dictionaryData.find(
+          (w) =>
+            w.word.toLowerCase() === item.correctAnswer.toLowerCase() ||
+            w.translation.toLowerCase() === item.correctAnswer.toLowerCase() ||
+            item.question.toLowerCase().includes(w.word.toLowerCase())
         );
-        return word ? { word, originalId: `${word.word}-${word.categories.join('-')}` } : null;
-      }).filter(Boolean) as Array<{ word: typeof dictionaryData[0], originalId: string }>;
+        if (match) unique.set(match.id, match);
+      }
+      return Array.from(unique.values());
     }
     return [];
-  }, [reviewMode, getWordsToReview, incorrectAnswers]);
+  }, [mode, dueWordIds, incorrectAnswers]);
 
-  const currentWordEntry = wordsToReview[currentIndex];
-  const currentWord = currentWordEntry?.word;
+  const totalTrackedWords = Object.keys(wordReviews).length;
+  const mistakeCount = useMemo(
+    () => new Set(incorrectAnswers.map((a) => `${a.lessonId}-${a.questionId}`)).size,
+    [incorrectAnswers]
+  );
 
-  const handleQuality = (quality: number) => {
-    if (currentWordEntry && reviewMode === 'srs' && currentWord) {
-      // Always use the correct format: word-categories
-      // This ensures consistency going forward
-      const correctId = `${currentWord.word}-${currentWord.categories.join('-')}`;
-      updateWordReview(correctId, quality);
-    }
-
-    if (currentIndex < wordsToReview.length - 1) {
-      setCurrentIndex(currentIndex + 1);
-      setShowAnswer(false);
-    } else {
-      setReviewComplete(true);
-    }
+  const resetToMenu = () => {
+    setMode(null);
+    setIndex(0);
+    setRevealed(false);
+    setDone(false);
   };
 
-  const speakWord = (text: string) => {
-    if (!preferences.audioEnabled) return;
-    
-    import('../utils/speech').then(({ speak }) => {
-      speak(text, { rate: 0.85 });
-    });
-  };
-
-  const resetReview = () => {
-    setCurrentIndex(0);
-    setShowAnswer(false);
-    setReviewComplete(false);
-    setReviewMode(null);
-  };
-
-  if (!reviewMode) {
-    const srsCount = getWordsToReview().length;
-    const incorrectCount = new Set(incorrectAnswers.map(a => a.question)).size;
-
+  if (!mode) {
     return (
-      <div className="w-full h-full max-w-4xl mx-auto px-4 py-4 md:py-6 flex items-center justify-center">
-        <div className="w-full max-w-2xl">
-          <div className="text-center mb-8">
-            <h1 className="text-3xl md:text-4xl font-bold mb-3">Review Mode</h1>
-            <p className="text-gray-400">Practice words you've learned and review mistakes</p>
-          </div>
-
-          <div className="grid md:grid-cols-2 gap-4">
-            {/* Spaced Repetition */}
-            <button
-              onClick={() => setReviewMode('srs')}
-              disabled={srsCount === 0}
-              className={`
-                p-8 rounded-2xl border-2 transition-all
-                ${srsCount > 0 
-                  ? 'bg-gradient-to-br from-blue-900/30 to-gray-800 border-blue-500/50 hover:border-blue-500 active:scale-95' 
-                  : 'bg-gray-800/50 border-gray-700 opacity-50 cursor-not-allowed'
-                }
-              `}
-            >
-              <div className="text-5xl mb-4">🔄</div>
-              <h2 className="text-xl font-bold mb-2">Spaced Repetition</h2>
-              <p className="text-gray-400 text-sm mb-4">Review words based on memory science</p>
-              <div className="text-3xl font-bold text-blue-400">
-                {srsCount} {srsCount === 1 ? 'word' : 'words'}
-              </div>
-              <p className="text-xs text-gray-500 mt-1">due for review</p>
-            </button>
-
-            {/* Incorrect Answers */}
-            <button
-              onClick={() => setReviewMode('incorrect')}
-              disabled={incorrectCount === 0}
-              className={`
-                p-8 rounded-2xl border-2 transition-all
-                ${incorrectCount > 0 
-                  ? 'bg-gradient-to-br from-orange-900/30 to-gray-800 border-orange-500/50 hover:border-orange-500 active:scale-95' 
-                  : 'bg-gray-800/50 border-gray-700 opacity-50 cursor-not-allowed'
-                }
-              `}
-            >
-              <div className="text-5xl mb-4">❌</div>
-              <h2 className="text-xl font-bold mb-2">Mistake Review</h2>
-              <p className="text-gray-400 text-sm mb-4">Practice words you got wrong</p>
-              <div className="text-3xl font-bold text-orange-400">
-                {incorrectCount} {incorrectCount === 1 ? 'word' : 'words'}
-              </div>
-              <p className="text-xs text-gray-500 mt-1">to practice</p>
-            </button>
-          </div>
-
-          {incorrectCount > 0 && (
-            <div className="mt-6 text-center">
-              <button
-                onClick={() => {
-                  if (confirm('Clear all incorrect answers history?')) {
-                    clearIncorrectAnswers();
-                  }
-                }}
-                className="text-sm text-gray-400 hover:text-gray-300 underline"
-              >
-                Clear mistake history
-              </button>
-            </div>
-          )}
-
-          <div className="mt-8 text-center">
-            <Link to="/lessons" className="text-blue-400 hover:text-blue-300 underline">
-              ← Back to Lessons
-            </Link>
-          </div>
+      <div className="max-w-4xl mx-auto px-4 sm:px-6 py-8 sm:py-12 space-y-6 animate-fade-in">
+        <div className="text-center max-w-2xl mx-auto">
+          <h1 className="font-display text-3xl sm:text-4xl font-bold">Spaced Repetition Review</h1>
+          <p className="text-ink-500 dark:text-parchment-300 mt-2">
+            Words from your lessons automatically schedule themselves right before you&apos;d forget them using the SM-2 memory algorithm.
+          </p>
         </div>
-      </div>
-    );
-  }
 
-  if (reviewComplete) {
-    return (
-      <div className="w-full h-full max-w-4xl mx-auto px-4 py-4 md:py-6 flex items-center justify-center">
-        <div className="w-full max-w-md text-center bg-gradient-to-br from-gray-800 to-gray-800/50 rounded-3xl p-8 border-2 border-green-500/30">
-          <div className="text-6xl mb-6">🎉</div>
-          <h2 className="text-3xl font-bold mb-4">Review Complete!</h2>
-          <p className="text-gray-300 mb-2">You reviewed</p>
-          <p className="text-4xl font-bold text-green-400 mb-8">{wordsToReview.length} words</p>
-          
-          <div className="space-y-3">
-            <button
-              onClick={resetReview}
-              className="w-full bg-gradient-to-r from-blue-600 to-blue-700 hover:from-blue-700 hover:to-blue-800 text-white font-bold py-4 px-8 rounded-2xl transition-all active:scale-95"
-            >
-              Review More
-            </button>
-            <Link
-              to="/lessons"
-              className="block w-full bg-gray-700 hover:bg-gray-600 text-white font-bold py-4 px-8 rounded-2xl transition-all active:scale-95"
-            >
-              Back to Lessons
-            </Link>
-          </div>
-        </div>
-      </div>
-    );
-  }
-
-  if (!currentWord) {
-    return (
-      <div className="w-full h-full flex items-center justify-center">
-        <div className="text-center">
-          <div className="text-6xl mb-4">📚</div>
-          <p className="text-gray-400">No words to review right now</p>
+        <div className="grid md:grid-cols-2 gap-5">
+          {/* SM-2 Due Review */}
           <button
-            onClick={resetReview}
-            className="mt-4 text-blue-400 hover:text-blue-300 underline"
+            type="button"
+            disabled={dueWordIds.length === 0}
+            onClick={() => {
+              setMode('srs');
+              setIndex(0);
+              setRevealed(false);
+              setDone(false);
+            }}
+            className={`text-left rounded-3xl border-2 p-7 transition-all shadow-card ${
+              dueWordIds.length > 0
+                ? 'bg-white dark:bg-lapis-900 border-lapis-500 hover:shadow-card-hover active:scale-[0.99]'
+                : 'bg-white/60 dark:bg-lapis-900/50 border-parchment-200 dark:border-lapis-800 opacity-70 cursor-not-allowed'
+            }`}
           >
-            Go Back
+            <div className="w-12 h-12 rounded-2xl bg-lapis-50 dark:bg-lapis-800 text-lapis-600 dark:text-gold-400 flex items-center justify-center mb-4">
+              <RotateCcw className="w-6 h-6" />
+            </div>
+            <h2 className="font-display text-2xl font-bold">Smart Review</h2>
+            <p className="text-sm text-ink-500 dark:text-parchment-300 mt-1 mb-5">
+              Rate how easily you remembered each word to tune future intervals.
+            </p>
+            <div className="flex items-baseline gap-2">
+              <span className="text-4xl font-extrabold text-lapis-700 dark:text-gold-400">
+                {dueWordIds.length}
+              </span>
+              <span className="text-sm font-semibold text-ink-500 dark:text-parchment-300">
+                {dueWordIds.length === 1 ? 'word due now' : 'words due now'}
+              </span>
+            </div>
+            <p className="text-xs text-ink-500 dark:text-parchment-300 mt-2">
+              {totalTrackedWords} total words tracked in your memory deck
+            </p>
+          </button>
+
+          {/* Mistake Review */}
+          <button
+            type="button"
+            disabled={mistakeCount === 0}
+            onClick={() => {
+              setMode('mistakes');
+              setIndex(0);
+              setRevealed(false);
+              setDone(false);
+            }}
+            className={`text-left rounded-3xl border-2 p-7 transition-all shadow-card ${
+              mistakeCount > 0
+                ? 'bg-white dark:bg-lapis-900 border-flame-400 hover:shadow-card-hover active:scale-[0.99]'
+                : 'bg-white/60 dark:bg-lapis-900/50 border-parchment-200 dark:border-lapis-800 opacity-70 cursor-not-allowed'
+            }`}
+          >
+            <div className="w-12 h-12 rounded-2xl bg-flame-50 dark:bg-flame-500/20 text-flame-600 dark:text-flame-400 flex items-center justify-center mb-4">
+              <AlertTriangle className="w-6 h-6" />
+            </div>
+            <h2 className="font-display text-2xl font-bold">Mistake Clinic</h2>
+            <p className="text-sm text-ink-500 dark:text-parchment-300 mt-1 mb-5">
+              Turn recent quiz misses into your strongest Chaldean words.
+            </p>
+            <div className="flex items-baseline gap-2">
+              <span className="text-4xl font-extrabold text-flame-600 dark:text-flame-400">
+                {mistakeCount}
+              </span>
+              <span className="text-sm font-semibold text-ink-500 dark:text-parchment-300">
+                {mistakeCount === 1 ? 'missed item' : 'missed items'}
+              </span>
+            </div>
           </button>
         </div>
+
+        {dueWordIds.length === 0 && mistakeCount === 0 && (
+          <div className="rounded-3xl bg-white dark:bg-lapis-900 border border-parchment-200 dark:border-lapis-800 p-8 text-center space-y-4">
+            <CheckCircle2 className="w-12 h-12 text-tigris-600 dark:text-tigris-400 mx-auto" />
+            <div>
+              <h2 className="font-display text-2xl font-bold">You&apos;re all caught up!</h2>
+              <p className="text-sm text-ink-500 dark:text-parchment-300 mt-1 max-w-md mx-auto">
+                Complete a new lesson or click &ldquo;Study Word&rdquo; on any entry in the Dictionary to add words to your spaced repetition deck.
+              </p>
+            </div>
+            <div className="flex flex-wrap justify-center gap-3 pt-2">
+              <Link
+                to="/lessons"
+                className="inline-flex items-center gap-2 px-5 py-3 rounded-xl bg-lapis-600 hover:bg-lapis-700 text-white font-bold text-sm"
+              >
+                <BookOpen className="w-4 h-4" /> Go to Lessons
+              </Link>
+              <Link
+                to="/dictionary"
+                className="inline-flex items-center gap-2 px-5 py-3 rounded-xl bg-parchment-100 dark:bg-lapis-800 font-bold text-sm"
+              >
+                Browse Dictionary
+              </Link>
+            </div>
+          </div>
+        )}
       </div>
     );
   }
 
-  return (
-    <div className="w-full h-full max-w-4xl mx-auto px-4 py-4 md:py-6 flex items-center justify-center">
-      <div className="w-full max-w-2xl">
-        {/* Progress */}
-        <div className="mb-6">
-          <div className="flex justify-between items-center mb-2">
-            <span className="text-sm text-gray-400">
-              {currentIndex + 1} / {wordsToReview.length}
-            </span>
-            <span className="text-sm text-gray-400">
-              {reviewMode === 'srs' ? '🔄 Spaced Repetition' : '❌ Mistake Review'}
-            </span>
+  if (done || deck.length === 0) {
+    return (
+      <div className="max-w-lg mx-auto px-4 py-12 animate-fade-in">
+        <div className="rounded-3xl bg-white dark:bg-lapis-900 border-2 border-tigris-500/40 p-8 text-center shadow-card space-y-5">
+          <div className="w-16 h-16 rounded-full bg-tigris-50 dark:bg-tigris-600/20 mx-auto flex items-center justify-center">
+            <Sparkles className="w-8 h-8 text-tigris-600 dark:text-tigris-400" />
           </div>
-          <div className="w-full bg-gray-700 h-2 rounded-full overflow-hidden">
-            <div 
-              className="bg-gradient-to-r from-blue-500 to-purple-500 h-full transition-all duration-300"
-              style={{ width: `${((currentIndex + 1) / wordsToReview.length) * 100}%` }}
-            />
+          <div>
+            <h1 className="font-display text-3xl font-bold">Review Session Complete!</h1>
+            <p className="text-ink-500 dark:text-parchment-300 mt-2">
+              Great consistency—your memory intervals have been updated.
+            </p>
+          </div>
+          <div className="space-y-2.5 pt-2">
+            {mode === 'mistakes' && (
+              <button
+                type="button"
+                onClick={() => {
+                  clearIncorrectAnswers();
+                  resetToMenu();
+                }}
+                className="w-full py-3.5 px-5 rounded-xl bg-tigris-600 hover:bg-tigris-700 text-white font-bold inline-flex items-center justify-center gap-2"
+              >
+                <Trash2 className="w-4 h-4" /> Mark Mistakes Cleared
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={resetToMenu}
+              className="w-full py-3.5 px-5 rounded-xl bg-lapis-600 hover:bg-lapis-700 text-white font-bold"
+            >
+              Back to Review Menu
+            </button>
           </div>
         </div>
+      </div>
+    );
+  }
 
-        {/* Card */}
-        <div className="bg-gradient-to-br from-gray-800 to-gray-800/80 rounded-3xl border-2 border-gray-700 p-8 md:p-12 min-h-[400px] flex flex-col">
-          {!showAnswer ? (
-            // Question
-            <div className="flex-1 flex flex-col items-center justify-center text-center">
-              <p className="text-sm text-blue-400 font-semibold uppercase tracking-wider mb-6">
-                What does this mean?
-              </p>
-              
-              <div className="mb-6">
-                <h2 className="text-6xl md:text-7xl font-bold mb-4 font-serif">{currentWord.script}</h2>
-                <h3 className="text-3xl md:text-4xl font-bold text-blue-400">{currentWord.word}</h3>
-              </div>
+  const card = deck[Math.min(index, deck.length - 1)];
+  const pct = Math.round(((index + 1) / deck.length) * 100);
 
-              {preferences.audioEnabled && (
-                <button
-                  onClick={() => speakWord(currentWord.word)}
-                  className="flex items-center gap-2 text-blue-400 hover:text-blue-300 transition-colors mb-8"
-                >
-                  <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                    <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>
-                    <path d="M19.07 4.93a10 10 0 0 1 0 14.14M15.54 8.46a5 5 0 0 1 0 7.07"></path>
-                  </svg>
-                  <span>Listen</span>
-                </button>
-              )}
+  const advance = (quality?: number) => {
+    if (mode === 'srs' && typeof quality === 'number') {
+      updateWordReview(card.id, quality);
+    }
+    if (index < deck.length - 1) {
+      setIndex((i) => i + 1);
+      setRevealed(false);
+    } else {
+      setDone(true);
+    }
+  };
 
-              <button
-                onClick={() => setShowAnswer(true)}
-                className="w-full bg-gradient-to-r from-blue-600 to-blue-700 hover:from-blue-700 hover:to-blue-800 text-white font-bold py-4 px-8 rounded-2xl transition-all active:scale-95"
-              >
-                Show Answer
-              </button>
-            </div>
-          ) : (
-            // Answer
-            <div className="flex-1 flex flex-col">
-              <div className="flex-1 flex flex-col items-center justify-center text-center mb-8">
-                <p className="text-sm text-green-400 font-semibold uppercase tracking-wider mb-4">
-                  Translation
-                </p>
-                
-                <div className="mb-4">
-                  <h2 className="text-5xl md:text-6xl font-bold mb-3 font-serif">{currentWord.script}</h2>
-                  <h3 className="text-2xl md:text-3xl font-bold text-blue-400 mb-2">{currentWord.word}</h3>
-                </div>
+  return (
+    <div className="max-w-xl mx-auto px-4 py-6 sm:py-10 animate-fade-in">
+      <div className="flex items-center justify-between mb-3">
+        <button
+          type="button"
+          onClick={resetToMenu}
+          className="inline-flex items-center gap-1.5 text-sm font-semibold text-ink-500 dark:text-parchment-300 hover:text-lapis-600"
+        >
+          <ArrowLeft className="w-4 h-4" /> Back
+        </button>
+        <span className="text-xs font-extrabold uppercase tracking-wider px-3 py-1 rounded-full bg-lapis-100 dark:bg-lapis-800 text-lapis-700 dark:text-lapis-200">
+          Card {index + 1} of {deck.length}
+        </span>
+      </div>
 
-                <div className="w-20 h-px bg-gray-700 my-4"></div>
+      <div className="w-full h-2.5 rounded-full bg-parchment-200 dark:bg-lapis-800 mb-6 overflow-hidden">
+        <div
+          className="h-full rounded-full bg-lapis-600 transition-all duration-300"
+          style={{ width: `${pct}%` }}
+        />
+      </div>
 
-                <div>
-                  <p className="text-3xl md:text-4xl font-bold text-green-400 mb-2">{currentWord.translation}</p>
-                  <p className="text-xl text-gray-400 italic">"{currentWord.phonetic}"</p>
-                </div>
-              </div>
+      <div className="rounded-3xl bg-white dark:bg-lapis-900 border-2 border-parchment-200 dark:border-lapis-800 p-7 sm:p-9 shadow-card text-center space-y-5">
+        <span className="inline-block text-xs font-extrabold uppercase tracking-wider px-3 py-1 rounded-full bg-parchment-100 dark:bg-lapis-800 text-ink-600 dark:text-parchment-200">
+          {card.category}
+        </span>
 
-              {/* Quality Buttons */}
-              {reviewMode === 'srs' ? (
-                <div>
-                  <p className="text-sm text-gray-400 text-center mb-3">How well did you remember?</p>
-                  <div className="grid grid-cols-2 gap-3">
-                    <button
-                      onClick={() => handleQuality(1)}
-                      className="bg-red-600/20 hover:bg-red-600/30 border-2 border-red-500/50 text-white font-bold py-3 px-4 rounded-xl transition-all active:scale-95"
-                    >
-                      😞 Again
-                    </button>
-                    <button
-                      onClick={() => handleQuality(3)}
-                      className="bg-yellow-600/20 hover:bg-yellow-600/30 border-2 border-yellow-500/50 text-white font-bold py-3 px-4 rounded-xl transition-all active:scale-95"
-                    >
-                      🤔 Hard
-                    </button>
-                    <button
-                      onClick={() => handleQuality(4)}
-                      className="bg-blue-600/20 hover:bg-blue-600/30 border-2 border-blue-500/50 text-white font-bold py-3 px-4 rounded-xl transition-all active:scale-95"
-                    >
-                      😊 Good
-                    </button>
-                    <button
-                      onClick={() => handleQuality(5)}
-                      className="bg-green-600/20 hover:bg-green-600/30 border-2 border-green-500/50 text-white font-bold py-3 px-4 rounded-xl transition-all active:scale-95"
-                    >
-                      🎉 Easy
-                    </button>
-                  </div>
-                </div>
-              ) : (
-                <button
-                  onClick={() => handleQuality(0)}
-                  className="w-full bg-gradient-to-r from-blue-600 to-blue-700 hover:from-blue-700 hover:to-blue-800 text-white font-bold py-4 px-8 rounded-2xl transition-all active:scale-95"
-                >
-                  Next Word →
-                </button>
-              )}
-            </div>
+        <div>
+          <h2 className="font-display text-4xl sm:text-5xl font-bold text-ink-900 dark:text-white">
+            {card.word}
+          </h2>
+          <p className="text-lg text-ink-500 dark:text-parchment-300 mt-1">
+            {formatSyllables(card.phonetic)}
+          </p>
+          {showScript && card.script && (
+            <p className="syriac-text text-3xl text-gold-700 dark:text-gold-300 mt-2" lang="syr">
+              {card.script}
+            </p>
           )}
         </div>
+
+        <div className="flex justify-center">
+          <AudioButton wordId={card.id} wordText={card.word} phonetic={card.phonetic} showSlow />
+        </div>
+
+        {revealed ? (
+          <div className="pt-5 border-t border-parchment-200 dark:border-lapis-800 space-y-5 animate-fade-in">
+            <div>
+              <p className="text-xs font-bold uppercase tracking-wider text-ink-500 dark:text-parchment-300">
+                Meaning
+              </p>
+              <p className="font-display text-3xl font-bold text-lapis-700 dark:text-gold-300 mt-1">
+                {card.translation}
+              </p>
+            </div>
+
+            {mode === 'srs' ? (
+              <div className="space-y-2">
+                <p className="text-xs font-semibold text-ink-500 dark:text-parchment-300">
+                  How well did you remember this?
+                </p>
+                <div className="grid grid-cols-4 gap-2">
+                  {[
+                    { q: 1, label: 'Again', color: 'bg-red-600 hover:bg-red-700 text-white' },
+                    { q: 3, label: 'Hard', color: 'bg-flame-500 hover:bg-flame-600 text-white' },
+                    { q: 4, label: 'Good', color: 'bg-lapis-600 hover:bg-lapis-700 text-white' },
+                    { q: 5, label: 'Easy', color: 'bg-tigris-600 hover:bg-tigris-700 text-white' },
+                  ].map((btn) => {
+                    const days = previewReviewInterval(card.id, btn.q);
+                    return (
+                      <button
+                        key={btn.q}
+                        type="button"
+                        onClick={() => advance(btn.q)}
+                        className={`py-3 px-2 rounded-xl font-bold text-xs sm:text-sm transition-transform active:scale-95 ${btn.color}`}
+                      >
+                        <span className="block">{btn.label}</span>
+                        <span className="block text-[11px] opacity-85 font-semibold mt-0.5">
+                          {days}d
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => advance()}
+                className="w-full py-3.5 px-6 rounded-xl bg-lapis-600 hover:bg-lapis-700 text-white font-bold"
+              >
+                Next Mistake →
+              </button>
+            )}
+          </div>
+        ) : (
+          <button
+            type="button"
+            onClick={() => setRevealed(true)}
+            className="w-full py-4 px-6 rounded-2xl bg-lapis-600 hover:bg-lapis-700 text-white font-bold text-base shadow-md"
+          >
+            Reveal Meaning
+          </button>
+        )}
       </div>
     </div>
   );
 }
-

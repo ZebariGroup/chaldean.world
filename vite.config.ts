@@ -8,48 +8,70 @@ export default defineConfig({
     react(),
     VitePWA({
       registerType: 'autoUpdate',
-      includeAssets: ['favicon.ico', 'logo.png'],
+      includeAssets: ['assyrian-star.svg', 'assyrian-star.png', 'pwa-192x192.png', 'pwa-512x512.png'],
       workbox: {
         globPatterns: ['**/*.{js,css,html,ico,png,svg,json,woff2}'],
+        globIgnores: ['audio/**/*.mp3'],
+        navigateFallback: '/index.html',
         skipWaiting: true,
         clientsClaim: true,
         runtimeCaching: [
           {
+            urlPattern: /\/audio\/.*\.mp3$/i,
+            handler: 'CacheFirst',
+            options: {
+              cacheName: 'chaldean-word-audio-cache',
+              expiration: {
+                maxEntries: 900,
+                maxAgeSeconds: 60 * 60 * 24 * 180,
+              },
+              cacheableResponse: { statuses: [0, 200] },
+            },
+          },
+          {
             urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,
             handler: 'CacheFirst',
             options: {
-              cacheName: 'google-fonts-cache',
+              cacheName: 'google-fonts-stylesheets',
               expiration: {
                 maxEntries: 10,
-                maxAgeSeconds: 60 * 60 * 24 * 365 // 1 year
+                maxAgeSeconds: 60 * 60 * 24 * 365,
               },
-              cacheableResponse: {
-                statuses: [0, 200]
-              }
-            }
+              cacheableResponse: { statuses: [0, 200] },
+            },
           },
           {
-            urlPattern: /^https:\/\/images\.unsplash\.com\/.*/i,
+            urlPattern: /^https:\/\/fonts\.gstatic\.com\/.*/i,
             handler: 'CacheFirst',
             options: {
-              cacheName: 'unsplash-images-cache',
+              cacheName: 'google-fonts-webfonts',
               expiration: {
-                maxEntries: 50,
-                maxAgeSeconds: 60 * 60 * 24 * 30 // 30 days
+                maxEntries: 30,
+                maxAgeSeconds: 60 * 60 * 24 * 365,
               },
-              cacheableResponse: {
-                statuses: [0, 200]
-              }
-            }
-          }
-        ]
+              cacheableResponse: { statuses: [0, 200] },
+            },
+          },
+          {
+            urlPattern: /^https:\/\/.*\.supabase\.co\/storage\/v1\/object\/public\/pronunciations\/.*/i,
+            handler: 'CacheFirst',
+            options: {
+              cacheName: 'native-audio-cache',
+              expiration: {
+                maxEntries: 500,
+                maxAgeSeconds: 60 * 60 * 24 * 90,
+              },
+              cacheableResponse: { statuses: [0, 200] },
+            },
+          },
+        ],
       },
       manifest: {
-        name: 'Chaldean World - Learn Chaldean Language',
+        name: 'Chaldean World — Learn Chaldean (Sureth)',
         short_name: 'Chaldean World',
-        description: 'Learn to speak Chaldean with interactive lessons, flashcards, and spaced repetition',
-        theme_color: '#1f2937',
-        background_color: '#111827',
+        description: 'Learn spoken Chaldean (Sureth) with guided lessons, spaced repetition, native-speaker recordings, and East Syriac script training.',
+        theme_color: '#1B499B',
+        background_color: '#FAF7F2',
         display: 'standalone',
         scope: '/',
         start_url: '/',
@@ -57,51 +79,51 @@ export default defineConfig({
         categories: ['education', 'language'],
         shortcuts: [
           {
-            name: 'Start Learning',
-            short_name: 'Lessons',
-            description: 'Continue your lessons',
-            url: '/#/lessons',
-            icons: [{ src: 'pwa-192x192.png', sizes: '192x192' }]
+            name: 'Guided Lessons',
+            short_name: 'Learn',
+            description: 'Continue your Chaldean learning path',
+            url: '/lessons',
+            icons: [{ src: 'pwa-192x192.png', sizes: '192x192' }],
           },
           {
-            name: 'Practice',
-            short_name: 'Practice',
-            description: 'Practice words',
-            url: '/#/practice',
-            icons: [{ src: 'pwa-192x192.png', sizes: '192x192' }]
+            name: 'Dictionary',
+            short_name: 'Dictionary',
+            description: 'Search 700+ Chaldean words',
+            url: '/dictionary',
+            icons: [{ src: 'pwa-192x192.png', sizes: '192x192' }],
           },
           {
-            name: 'Review',
+            name: 'Review Words',
             short_name: 'Review',
-            description: 'Review words',
-            url: '/#/review',
-            icons: [{ src: 'pwa-192x192.png', sizes: '192x192' }]
-          }
+            description: 'Spaced repetition flashcards',
+            url: '/review',
+            icons: [{ src: 'pwa-192x192.png', sizes: '192x192' }],
+          },
         ],
         icons: [
           {
-            src: 'logo.png',
-            sizes: '512x512',
-            type: 'image/png',
-            purpose: 'any maskable'
+            src: 'assyrian-star.svg',
+            sizes: 'any',
+            type: 'image/svg+xml',
+            purpose: 'any maskable',
           },
           {
             src: 'pwa-192x192.png',
             sizes: '192x192',
             type: 'image/png',
-            purpose: 'any maskable'
+            purpose: 'any maskable',
           },
           {
             src: 'pwa-512x512.png',
             sizes: '512x512',
             type: 'image/png',
-            purpose: 'any maskable'
-          }
-        ]
+            purpose: 'any maskable',
+          },
+        ],
       },
       devOptions: {
-        enabled: true
-      }
-    })
+        enabled: false,
+      },
+    }),
   ],
 })

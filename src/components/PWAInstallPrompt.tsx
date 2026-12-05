@@ -1,4 +1,5 @@
 import { useState, useEffect } from 'react';
+import { Download, X } from 'lucide-react';
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
@@ -7,92 +8,78 @@ interface BeforeInstallPromptEvent extends Event {
 
 export default function PWAInstallPrompt() {
   const [deferredPrompt, setDeferredPrompt] = useState<BeforeInstallPromptEvent | null>(null);
-  const [showPrompt, setShowPrompt] = useState(false);
-  const [isInstalled, setIsInstalled] = useState(false);
+  const [dismissed, setDismissed] = useState(() => {
+    try {
+      return localStorage.getItem('chaldean-pwa-dismissed') === '1';
+    } catch {
+      return false;
+    }
+  });
 
   useEffect(() => {
-    // Check if already installed
-    if (window.matchMedia('(display-mode: standalone)').matches || (window.navigator as any).standalone) {
-      setIsInstalled(true);
-      return;
-    }
-
-    // Listen for beforeinstallprompt event
-    const handleBeforeInstallPrompt = (e: Event) => {
+    const handler = (e: Event) => {
       e.preventDefault();
       setDeferredPrompt(e as BeforeInstallPromptEvent);
-      
-      // Show prompt after a delay if user hasn't dismissed it
-      const dismissed = localStorage.getItem('pwa-install-dismissed');
-      if (!dismissed) {
-        setTimeout(() => setShowPrompt(true), 3000);
-      }
     };
-
-    window.addEventListener('beforeinstallprompt', handleBeforeInstallPrompt);
-
-    // Check if app was just installed
-    window.addEventListener('appinstalled', () => {
-      setIsInstalled(true);
-      setShowPrompt(false);
-      localStorage.removeItem('pwa-install-dismissed');
-    });
-
-    return () => {
-      window.removeEventListener('beforeinstallprompt', handleBeforeInstallPrompt);
-    };
+    window.addEventListener('beforeinstallprompt', handler);
+    return () => window.removeEventListener('beforeinstallprompt', handler);
   }, []);
 
-  const handleInstallClick = async () => {
-    if (!deferredPrompt) return;
+  if (!deferredPrompt || dismissed) return null;
 
-    deferredPrompt.prompt();
-    const { outcome } = await deferredPrompt.userChoice;
-    
-    if (outcome === 'accepted') {
-      setIsInstalled(true);
-      setShowPrompt(false);
-    }
-    
+  const handleInstall = async () => {
+    await deferredPrompt.prompt();
+    await deferredPrompt.userChoice;
     setDeferredPrompt(null);
   };
 
   const handleDismiss = () => {
-    setShowPrompt(false);
-    localStorage.setItem('pwa-install-dismissed', Date.now().toString());
+    setDismissed(true);
+    try {
+      localStorage.setItem('chaldean-pwa-dismissed', '1');
+    } catch {
+      // ignore
+    }
   };
 
-  if (isInstalled || !showPrompt || !deferredPrompt) return null;
-
   return (
-    <div className="fixed bottom-0 left-0 right-0 z-50 p-4 pb-safe md:hidden">
-      <div className="bg-gradient-to-r from-blue-600 to-purple-600 rounded-2xl p-4 shadow-2xl border-2 border-blue-400/50 max-w-md mx-auto">
-        <div className="flex items-start gap-3">
-          <div className="flex-shrink-0 text-3xl">📱</div>
-          <div className="flex-1">
-            <h3 className="font-bold text-white text-lg mb-1">Install Chaldean World</h3>
-            <p className="text-blue-100 text-sm mb-3">
-              Add to home screen for a better experience and offline access
-            </p>
-            <div className="flex gap-2">
-              <button
-                onClick={handleInstallClick}
-                className="flex-1 bg-white text-blue-600 font-bold py-2.5 px-4 rounded-xl active:scale-95 transition-transform"
-              >
-                Install
-              </button>
-              <button
-                onClick={handleDismiss}
-                className="px-4 py-2.5 text-white/80 hover:text-white transition-colors"
-                aria-label="Dismiss"
-              >
-                ✕
-              </button>
-            </div>
+    <div className="fixed bottom-20 lg:bottom-6 right-4 left-4 sm:left-auto sm:w-80 z-40 rounded-2xl bg-white dark:bg-lapis-900 border border-parchment-200 dark:border-lapis-700 shadow-2xl p-4 animate-fade-in">
+      <div className="flex items-start gap-3">
+        <div className="w-10 h-10 rounded-xl bg-lapis-50 dark:bg-lapis-800 p-2 shrink-0 flex items-center justify-center">
+          <img src="/assyrian-star.svg" alt="" className="w-full h-full object-contain" />
+        </div>
+        <div className="flex-1 min-w-0">
+          <p className="font-bold text-sm text-ink-900 dark:text-white">Install Chaldean World</p>
+          <p className="text-xs text-ink-500 dark:text-parchment-300 mt-0.5">
+            Add to your home screen for instant offline practice.
+          </p>
+          <div className="mt-3 flex items-center gap-2">
+            <button
+              type="button"
+              onClick={handleInstall}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-lapis-600 hover:bg-lapis-700 text-white text-xs font-bold"
+            >
+              <Download className="w-3.5 h-3.5" />
+              Install App
+            </button>
+            <button
+              type="button"
+              onClick={handleDismiss}
+              className="px-2.5 py-1.5 rounded-lg text-xs font-semibold text-ink-500 dark:text-parchment-300 hover:bg-parchment-100 dark:hover:bg-lapis-800"
+            >
+              Not now
+            </button>
           </div>
         </div>
+        <button
+          type="button"
+          onClick={handleDismiss}
+          aria-label="Close install prompt"
+          className="text-ink-500 hover:text-ink-900 dark:hover:text-white p-1"
+        >
+          <X className="w-4 h-4" />
+        </button>
       </div>
     </div>
   );
 }
-

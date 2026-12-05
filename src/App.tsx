@@ -1,106 +1,78 @@
-import { HashRouter, Routes, Route, useLocation, Navigate } from 'react-router-dom';
-import { useEffect, useState } from 'react';
-import Layout from './components/Layout';
-import SplashScreen from './components/SplashScreen';
-import Auth from './components/Auth';
-import Welcome from './pages/Welcome';
-import Onboarding from './pages/Onboarding';
-import Home from './pages/Home';
-import Lessons from './pages/Lessons';
-import LessonRunner from './pages/LessonRunner';
-import Practice from './pages/Practice';
-import Dictionary from './pages/Dictionary';
-import Translator from './pages/Translator';
-import Settings from './pages/Settings';
-import Review from './pages/Review';
-import AdminDashboard from './pages/AdminDashboard';
-import EmailConfirmation from './pages/EmailConfirmation';
-import Forum from './pages/Forum';
-import PostView from './pages/PostView';
-import CreatePost from './pages/CreatePost';
-import ForumAdmin from './pages/ForumAdmin';
-// import EnglishArabicDictionary from './pages/EnglishArabicDictionary';
-import ProtectedRoute from './components/ProtectedRoute';
-import { ProgressProvider } from './context/ProgressContext';
+import { BrowserRouter, Routes, Route, Navigate, useLocation } from 'react-router-dom';
+import { Suspense, lazy, useEffect } from 'react';
+import { ThemeProvider } from './context/ThemeContext';
 import { AuthProvider } from './context/AuthContext';
+import { ProgressProvider } from './context/ProgressContext';
+import Layout from './components/Layout';
+import Kiosk from './pages/Kiosk';
+
+const Home = lazy(() => import('./pages/Home'));
+const Lessons = lazy(() => import('./pages/Lessons'));
+const LessonRunner = lazy(() => import('./pages/LessonRunner'));
+const Dictionary = lazy(() => import('./pages/Dictionary'));
+const Translator = lazy(() => import('./pages/Translator'));
+const Practice = lazy(() => import('./pages/Practice'));
+const Review = lazy(() => import('./pages/Review'));
+const ScriptAcademy = lazy(() => import('./pages/ScriptAcademy'));
+const Studio = lazy(() => import('./pages/Studio'));
+const Account = lazy(() => import('./pages/Account'));
 
 function ScrollToTop() {
   const { pathname } = useLocation();
 
   useEffect(() => {
-    const mainElement = document.querySelector('main');
-    if (mainElement) {
-      mainElement.scrollTo(0, 0);
-    }
+    window.scrollTo({ top: 0, behavior: 'auto' });
   }, [pathname]);
 
   return null;
 }
 
-function App() {
-  const [showSplash, setShowSplash] = useState(true);
-
-  // Check if user has seen splash before (for returning users)
-  useEffect(() => {
-    const hasSeenSplash = sessionStorage.getItem('hasSeenSplash');
-    // Only show splash on first visit
-    const isFirstVisit = !localStorage.getItem('hasVisited');
-    
-    if (hasSeenSplash || !isFirstVisit) {
-      setShowSplash(false);
-    } else {
-      localStorage.setItem('hasVisited', 'true');
-    }
-  }, []);
-
-  const handleSplashComplete = () => {
-    sessionStorage.setItem('hasSeenSplash', 'true');
-    setShowSplash(false);
-  };
-
-  if (showSplash) {
-    return <SplashScreen onComplete={handleSplashComplete} />;
-  }
-
+function PageLoader() {
   return (
-    <AuthProvider>
-      <HashRouter>
-        <ScrollToTop />
-        <Routes>
-          <Route path="/welcome" element={<Welcome />} />
-          <Route path="/auth" element={<Auth />} />
-          <Route path="/onboarding" element={<Onboarding />} />
-          <Route path="/confirm-email" element={<EmailConfirmation />} />
-          <Route
-            path="/"
-            element={
-              <ProtectedRoute>
-                <ProgressProvider>
-                  <Layout />
-                </ProgressProvider>
-              </ProtectedRoute>
-            }
-          >
-            <Route index element={<Home />} />
-            <Route path="lessons" element={<Lessons />} />
-            <Route path="lessons/:lessonId" element={<LessonRunner />} />
-            <Route path="practice" element={<Practice />} />
-            <Route path="dictionary" element={<Dictionary />} />
-            <Route path="translator" element={<Translator />} />
-            <Route path="review" element={<Review />} />
-            <Route path="settings" element={<Settings />} />
-            <Route path="admin" element={<AdminDashboard />} />
-            <Route path="forum" element={<Forum />} />
-            <Route path="forum/post/:postId" element={<PostView />} />
-            <Route path="forum/new" element={<CreatePost />} />
-            <Route path="forum/admin" element={<ForumAdmin />} />
-            {/* <Route path="english-arabic" element={<EnglishArabicDictionary />} /> */}
-          </Route>
-          <Route path="*" element={<Navigate to="/welcome" replace />} />
-        </Routes>
-      </HashRouter>
-    </AuthProvider>
+    <div
+      role="status"
+      aria-live="polite"
+      className="max-w-3xl mx-auto px-4 py-20 text-center text-ink-500 dark:text-parchment-300 font-semibold animate-pulse-soft"
+    >
+      Loading Chaldean World...
+    </div>
   );
 }
 
-export default App;
+export default function App() {
+  return (
+    <ThemeProvider>
+      <AuthProvider>
+        <ProgressProvider>
+          <BrowserRouter>
+            <ScrollToTop />
+            <Suspense fallback={<PageLoader />}>
+              <Routes>
+                {/* Training Mode Default: Full-Screen Elder Recording Kiosk at chaldean.world */}
+                <Route path="/" element={<Kiosk />} />
+                <Route path="/kiosk" element={<Kiosk />} />
+
+                {/* Full Chaldean World Learner App */}
+                <Route element={<Layout />}>
+                  <Route path="learn" element={<Home />} />
+                  <Route path="lessons" element={<Lessons />} />
+                  <Route path="lessons/:lessonId" element={<LessonRunner />} />
+                  <Route path="dictionary" element={<Dictionary />} />
+                  <Route path="translator" element={<Translator />} />
+                  <Route path="practice" element={<Practice />} />
+                  <Route path="review" element={<Review />} />
+                  <Route path="script" element={<ScriptAcademy />} />
+                  <Route path="studio" element={<Studio />} />
+                  <Route path="account" element={<Account />} />
+                  <Route path="settings" element={<Navigate to="/account" replace />} />
+                </Route>
+
+                <Route path="*" element={<Navigate to="/" replace />} />
+              </Routes>
+            </Suspense>
+          </BrowserRouter>
+        </ProgressProvider>
+      </AuthProvider>
+    </ThemeProvider>
+  );
+}

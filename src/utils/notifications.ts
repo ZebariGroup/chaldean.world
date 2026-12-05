@@ -1,8 +1,7 @@
-// Notification utilities for daily reminders
+// Browser daily reminder notifications
 
 export const requestNotificationPermission = async (): Promise<boolean> => {
-  if (!('Notification' in window)) {
-    console.log('This browser does not support notifications');
+  if (typeof window === 'undefined' || !('Notification' in window)) {
     return false;
   }
 
@@ -18,51 +17,44 @@ export const requestNotificationPermission = async (): Promise<boolean> => {
   return false;
 };
 
-export const scheduleDailyReminder = (preferences: { notificationsEnabled: boolean; dailyGoal: number }) => {
-  if (!preferences.notificationsEnabled) return;
-
-  // Check if user hasn't studied today
-  const lastStudy = localStorage.getItem('chaldean-last-study');
-  const today = new Date().toDateString();
-  
-  if (lastStudy !== today) {
-    showNotification(
-      'Time to learn Chaldean! 📚',
-      `Complete ${preferences.dailyGoal} lessons to reach your daily goal`
-    );
-  }
-};
-
 export const showNotification = (title: string, body: string) => {
-  if (Notification.permission === 'granted') {
+  if (typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'granted') {
     new Notification(title, {
       body,
       icon: '/pwa-192x192.png',
       badge: '/pwa-192x192.png',
       tag: 'chaldean-reminder',
-      requireInteraction: false,
     });
   }
 };
 
-export const setupDailyReminders = () => {
-  // Check every hour if user should be reminded
-  setInterval(() => {
-    const now = new Date();
-    const hour = now.getHours();
-    
-    // Send reminder at 7 PM if not studied today
-    if (hour === 19) {
-      const preferences = localStorage.getItem('chaldean-progress');
-      if (preferences) {
-        try {
-          const parsed = JSON.parse(preferences);
-          scheduleDailyReminder(parsed.preferences);
-        } catch (e) {
-          console.error('Failed to parse preferences for notifications');
-        }
-      }
-    }
-  }, 3600000); // Check every hour
-};
+function getTodayIso(): string {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
 
+export const setupDailyReminders = () => {
+  if (typeof window === 'undefined') return;
+
+  window.setInterval(() => {
+    const now = new Date();
+    if (now.getHours() !== 19) return;
+
+    try {
+      const saved = localStorage.getItem('chaldean-v2-progress');
+      if (!saved) return;
+      const parsed = JSON.parse(saved);
+      if (!parsed.preferences?.notificationsEnabled) return;
+
+      const today = getTodayIso();
+      if (parsed.lastStudyDate !== today) {
+        showNotification(
+          'Shlama! Time to practice Sureth',
+          `Complete ${parsed.preferences.dailyGoal || 3} quick lessons to keep your streak alive.`
+        );
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }, 3600000);
+};

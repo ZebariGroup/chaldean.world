@@ -1,755 +1,695 @@
-import { createContext, useContext, useState, useEffect, ReactNode, useCallback, useMemo } from 'react';
-import { supabase } from '../lib/supabase';
+import {
+  createContext,
+  useContext,
+  useState,
+  useEffect,
+  useCallback,
+  useMemo,
+  useRef,
+  type ReactNode,
+} from 'react';
+import type {
+  Badge,
+  IncorrectAnswer,
+  ProgressState,
+  UserPreferences,
+  WordReview,
+} from '../types';
+import { resolveWordByLegacyOrId } from '../data/dictionary';
+import { learningUnits } from '../data/units';
 import { useAuth } from './AuthContext';
+import { useTheme } from './ThemeContext';
+import {
+  fetchCloudSnapshot,
+  mergeProgressStates,
+  pushProgressToCloud,
+  removeFavoriteFromCloud,
+} from '../services/sync';
+import { loadAudioCatalog } from '../services/audio';
 
-// Spaced Repetition: Track word review performance
-interface WordReview {
-  wordId: string;
-  lastReviewed: string;
-  nextReview: string;
-  easeFactor: number;
-  interval: number;
-  repetitions: number;
-  correctCount: number;
-  incorrectCount: number;
-}
+const STORAGE_KEY_V2 = 'chaldean-v2-progress';
+const STORAGE_KEY_V1 = 'chaldean-progress';
 
-// Track favorites
-interface FavoriteWord {
-  wordId: string;
-  addedAt: string;
-}
-
-// Track incorrect answers for review
-interface IncorrectAnswer {
-  lessonId: number;
-  questionId: number;
-  timestamp: string;
-  question: string;
-  userAnswer: string;
-  correctAnswer: string;
-}
-
-// User preferences
-interface UserPreferences {
-  dailyGoal: number;
-  notificationsEnabled: boolean;
-  darkMode: boolean;
-  audioEnabled: boolean;
-  learningGoal: 'conversation' | 'reading' | 'travel' | 'general';
-}
-
-// Achievement badges
-interface Badge {
-  id: string;
-  name: string;
-  description: string;
-  earnedAt: string | null;
-}
-
-interface ProgressState {
-  points: number;
-  completedLessons: number[];
-  currentStreak: number;
-  lastLogin: string | null;
-  longestStreak: number;
-  streakFreezeUsed: boolean;
-  level: number;
-  wordsLearned: string[];
-  wordReviews: Record<string, WordReview>;
-  favorites: FavoriteWord[];
-  incorrectAnswers: IncorrectAnswer[];
-  preferences: UserPreferences;
-  badges: Badge[];
-  totalStudyTime: number; // in minutes
-  lastStudyDate: string | null;
-  dailyProgress: number; // lessons completed today
-}
-
-interface ProgressContextType extends ProgressState {
-  loading: boolean;
-  addPoints: (amount: number) => void;
-  completeLesson: (lessonId: number) => void;
-  checkStreak: () => void;
-  addWordToReview: (wordId: string) => void;
-  updateWordReview: (wordId: string, quality: number) => void; // SM-2 algorithm
-  toggleFavorite: (wordId: string) => void;
-  isFavorite: (wordId: string) => boolean;
-  addIncorrectAnswer: (answer: IncorrectAnswer) => void;
-  clearIncorrectAnswers: () => void;
-  updatePreferences: (prefs: Partial<UserPreferences>) => void;
-  addStudyTime: (minutes: number) => void;
-  getWordsToReview: () => string[];
-  exportProgress: () => string;
-  importProgress: (data: string) => void;
-  resetProgress: () => void;
-}
+export type SyncState = 'guest' | 'syncing' | 'synced' | 'offline';
 
 const defaultBadges: Badge[] = [
-  { id: 'first-lesson', name: 'First Steps', description: 'Complete your first lesson', earnedAt: null },
-  { id: 'week-streak', name: 'Week Warrior', description: '7-day streak', earnedAt: null },
-  { id: 'month-streak', name: 'Monthly Master', description: '30-day streak', earnedAt: null },
-  { id: 'hundred-words', name: 'Vocabulary Builder', description: 'Learn 100 words', earnedAt: null },
-  { id: 'all-beginner', name: 'Beginner Graduate', description: 'Complete all beginner lessons', earnedAt: null },
-  { id: 'practice-master', name: 'Practice Master', description: 'Complete 50 practice sessions', earnedAt: null },
+  { id: 'first-lesson', name: 'First Steps', description: 'Complete your first Chaldean lesson', icon: '🌱', earnedAt: null },
+  { id: 'unit-one', name: 'Warm Welcome', description: 'Complete all of Unit 1: First Words & Warmth', icon: '🏛️', earnedAt: null },
+  { id: 'week-streak', name: 'Week Warrior', description: 'Reach a 7-day learning streak', icon: '🔥', earnedAt: null },
+  { id: 'month-streak', name: 'Monthly Keeper', description: 'Reach a 30-day learning streak', icon: '⭐', earnedAt: null },
+  { id: 'fifty-words', name: 'Growing Voice', description: 'Learn 50 Sureth words', icon: '🗣️', earnedAt: null },
+  { id: 'hundred-words', name: 'Vocabulary Builder', description: 'Learn 100 Sureth words', icon: '📚', earnedAt: null },
+  { id: 'practice-champion', name: 'Practice Champion', description: 'Complete 10 practice games', icon: '🎯', earnedAt: null },
+  { id: 'script-explorer', name: 'Script Explorer', description: 'Master 10 East Syriac letters', icon: '✒️', earnedAt: null },
 ];
 
+function todayIso(): string {
+  const d = new Date();
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+function daysBetween(isoA: string, isoB: string): number {
+  const a = new Date(`${isoA}T00:00:00`);
+  const b = new Date(`${isoB}T00:00:00`);
+  return Math.round((b.getTime() - a.getTime()) / 86400000);
+}
+
 const defaultState: ProgressState = {
+  version: 2,
   points: 0,
+  level: 1,
   completedLessons: [],
+  lessonScores: {},
   currentStreak: 0,
-  lastLogin: null,
   longestStreak: 0,
   streakFreezeUsed: false,
-  level: 1,
+  lastStudyDate: null,
+  dailyProgress: 0,
   wordsLearned: [],
   wordReviews: {},
   favorites: [],
   incorrectAnswers: [],
+  badges: defaultBadges,
+  masteredLetters: [],
+  practiceSessionsCompleted: 0,
+  totalStudyTime: 0,
+  activityLog: {},
   preferences: {
     dailyGoal: 3,
     notificationsEnabled: false,
-    darkMode: true,
-    audioEnabled: true,
-    learningGoal: 'general',
+    learningGoal: 'conversation',
+    dialectPref: 'General',
   },
-  badges: defaultBadges,
-  totalStudyTime: 0,
-  lastStudyDate: null,
-  dailyProgress: 0,
 };
+
+function migrateLegacyProgress(raw: Record<string, unknown>): ProgressState {
+  const migratedReviews: Record<string, WordReview> = {};
+  const legacyReviews = (raw.wordReviews as Record<string, WordReview>) || {};
+  for (const [key, rev] of Object.entries(legacyReviews)) {
+    const resolved = resolveWordByLegacyOrId(key);
+    const stableId = resolved ? resolved.id : key;
+    migratedReviews[stableId] = { ...rev, wordId: stableId };
+  }
+
+  const migratedFavs = Array.isArray(raw.favorites)
+    ? (raw.favorites as Array<{ wordId: string; addedAt: string }>).map((f) => {
+        const resolved = resolveWordByLegacyOrId(f.wordId);
+        return { wordId: resolved ? resolved.id : f.wordId, addedAt: f.addedAt };
+      })
+    : [];
+
+  const migratedWords = Array.isArray(raw.wordsLearned)
+    ? Array.from(
+        new Set(
+          (raw.wordsLearned as string[]).map((w) => {
+            const resolved = resolveWordByLegacyOrId(w);
+            return resolved ? resolved.id : w;
+          })
+        )
+      )
+    : Object.keys(migratedReviews);
+
+  const points = typeof raw.points === 'number' ? raw.points : 0;
+
+  return {
+    ...defaultState,
+    points,
+    level: Math.floor(points / 500) + 1,
+    completedLessons: Array.isArray(raw.completedLessons) ? (raw.completedLessons as number[]) : [],
+    currentStreak: typeof raw.currentStreak === 'number' ? raw.currentStreak : 0,
+    longestStreak: typeof raw.longestStreak === 'number' ? raw.longestStreak : 0,
+    streakFreezeUsed: Boolean(raw.streakFreezeUsed),
+    wordsLearned: migratedWords,
+    wordReviews: migratedReviews,
+    favorites: migratedFavs,
+    incorrectAnswers: Array.isArray(raw.incorrectAnswers) ? (raw.incorrectAnswers as IncorrectAnswer[]) : [],
+    totalStudyTime: typeof raw.totalStudyTime === 'number' ? raw.totalStudyTime : 0,
+    preferences: {
+      ...defaultState.preferences,
+      dailyGoal:
+        typeof (raw.preferences as { dailyGoal?: number } | undefined)?.dailyGoal === 'number'
+          ? (raw.preferences as { dailyGoal: number }).dailyGoal
+          : 3,
+    },
+  };
+}
+
+function loadInitialProgress(): ProgressState {
+  try {
+    const savedV2 = localStorage.getItem(STORAGE_KEY_V2);
+    if (savedV2) {
+      const parsed = JSON.parse(savedV2);
+      const mergedBadges = defaultBadges.map((b) => {
+        const existing = parsed.badges?.find((pb: Badge) => pb.id === b.id);
+        return existing ? { ...b, earnedAt: existing.earnedAt } : b;
+      });
+      return {
+        ...defaultState,
+        ...parsed,
+        badges: mergedBadges,
+        preferences: { ...defaultState.preferences, ...(parsed.preferences || {}) },
+      };
+    }
+
+    // Seamless upgrade from v1 localStorage if present
+    const savedV1 = localStorage.getItem(STORAGE_KEY_V1);
+    if (savedV1) {
+      return migrateLegacyProgress(JSON.parse(savedV1));
+    }
+  } catch (err) {
+    console.warn('Could not read local progress:', err);
+  }
+  return defaultState;
+}
+
+function applyBadges(state: ProgressState): Badge[] {
+  const now = new Date().toISOString();
+  const unit1Lessons = learningUnits[0]?.lessonIds || [];
+  const completedUnit1 =
+    unit1Lessons.length > 0 && unit1Lessons.every((id) => state.completedLessons.includes(id));
+
+  return state.badges.map((badge) => {
+    if (badge.earnedAt) return badge;
+    switch (badge.id) {
+      case 'first-lesson':
+        return state.completedLessons.length >= 1 ? { ...badge, earnedAt: now } : badge;
+      case 'unit-one':
+        return completedUnit1 ? { ...badge, earnedAt: now } : badge;
+      case 'week-streak':
+        return state.currentStreak >= 7 ? { ...badge, earnedAt: now } : badge;
+      case 'month-streak':
+        return state.currentStreak >= 30 ? { ...badge, earnedAt: now } : badge;
+      case 'fifty-words':
+        return state.wordsLearned.length >= 50 ? { ...badge, earnedAt: now } : badge;
+      case 'hundred-words':
+        return state.wordsLearned.length >= 100 ? { ...badge, earnedAt: now } : badge;
+      case 'practice-champion':
+        return state.practiceSessionsCompleted >= 10 ? { ...badge, earnedAt: now } : badge;
+      case 'script-explorer':
+        return state.masteredLetters.length >= 10 ? { ...badge, earnedAt: now } : badge;
+      default:
+        return badge;
+    }
+  });
+}
+
+function bumpStreakAndActivity(
+  prev: ProgressState,
+  delta: { xp?: number; lessons?: number; reviews?: number; minutes?: number }
+): ProgressState {
+  const today = todayIso();
+  const prevDate = prev.lastStudyDate;
+
+  let currentStreak = prev.currentStreak;
+  let streakFreezeUsed = prev.streakFreezeUsed;
+  let dailyProgress = prevDate === today ? prev.dailyProgress : 0;
+
+  if (!prevDate) {
+    currentStreak = 1;
+  } else if (prevDate !== today) {
+    const gap = daysBetween(prevDate, today);
+    if (gap === 1) {
+      currentStreak = prev.currentStreak + 1;
+    } else if (gap === 2 && !prev.streakFreezeUsed) {
+      currentStreak = prev.currentStreak + 1;
+      streakFreezeUsed = true;
+    } else if (gap > 1) {
+      currentStreak = 1;
+      streakFreezeUsed = false;
+    }
+  }
+
+  dailyProgress += delta.lessons || 0;
+  const longestStreak = Math.max(prev.longestStreak, currentStreak);
+
+  const existingDay = prev.activityLog[today] || {
+    date: today,
+    xp: 0,
+    lessons: 0,
+    reviews: 0,
+    minutes: 0,
+  };
+
+  const nextActivity = {
+    ...prev.activityLog,
+    [today]: {
+      date: today,
+      xp: existingDay.xp + (delta.xp || 0),
+      lessons: existingDay.lessons + (delta.lessons || 0),
+      reviews: existingDay.reviews + (delta.reviews || 0),
+      minutes: existingDay.minutes + (delta.minutes || 0),
+    },
+  };
+
+  const points = prev.points + (delta.xp || 0);
+  const level = Math.floor(points / 500) + 1;
+
+  return {
+    ...prev,
+    points,
+    level,
+    currentStreak,
+    longestStreak,
+    streakFreezeUsed,
+    lastStudyDate: today,
+    dailyProgress,
+    totalStudyTime: prev.totalStudyTime + (delta.minutes || 0),
+    activityLog: nextActivity,
+  };
+}
+
+export function computeNextSm2(quality: number, review: WordReview): Partial<WordReview> {
+  let { easeFactor, interval, repetitions } = review;
+
+  if (quality >= 3) {
+    if (repetitions === 0) interval = 1;
+    else if (repetitions === 1) interval = 6;
+    else interval = Math.round(interval * easeFactor);
+    repetitions += 1;
+  } else {
+    repetitions = 0;
+    interval = 1;
+  }
+
+  easeFactor = easeFactor + (0.1 - (5 - quality) * (0.08 + (5 - quality) * 0.02));
+  if (easeFactor < 1.3) easeFactor = 1.3;
+
+  const nextReview = new Date();
+  nextReview.setDate(nextReview.getDate() + interval);
+
+  return {
+    easeFactor,
+    interval,
+    repetitions,
+    lastReviewed: new Date().toISOString(),
+    nextReview: nextReview.toISOString(),
+  };
+}
+
+interface ProgressContextType extends ProgressState {
+  syncState: SyncState;
+  lastSyncedAt: string | null;
+  addPoints: (amount: number, source?: 'practice' | 'review' | 'script') => void;
+  completeLesson: (lessonId: number, score?: number, xpReward?: number, minutes?: number) => void;
+  addWordToReview: (wordId: string, dueImmediately?: boolean) => void;
+  updateWordReview: (wordId: string, quality: number) => void;
+  previewReviewInterval: (wordId: string, quality: number) => number;
+  toggleFavorite: (wordId: string) => void;
+  isFavorite: (wordId: string) => boolean;
+  addIncorrectAnswer: (answer: IncorrectAnswer) => void;
+  clearIncorrectAnswers: () => void;
+  markLetterMastered: (letterId: string) => void;
+  updatePreferences: (prefs: Partial<UserPreferences>) => void;
+  getWordsToReview: () => string[];
+  exportProgress: () => string;
+  importProgress: (data: string) => { ok: boolean; error?: string };
+  resetProgress: () => void;
+  triggerCloudSync: () => Promise<void>;
+}
 
 const ProgressContext = createContext<ProgressContextType | undefined>(undefined);
 
 export function ProgressProvider({ children }: { children: ReactNode }) {
-  const { user, isGuest } = useAuth();
-  const [state, setState] = useState<ProgressState>(defaultState);
-  const [loading, setLoading] = useState(true);
+  const { user, setProfileState } = useAuth();
+  const {
+    theme,
+    textScale,
+    showScript,
+    audioEnabled,
+    fallbackTts,
+    hydrateDisplay,
+  } = useTheme();
 
-  // Load progress from Supabase or localStorage
+  const [state, setState] = useState<ProgressState>(loadInitialProgress);
+  const [syncState, setSyncState] = useState<SyncState>('guest');
+  const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
+
+  const hydratedUserRef = useRef<string | null>(null);
+  const syncTimerRef = useRef<number | null>(null);
+  const stateRef = useRef(state);
+  stateRef.current = state;
+
+  // Load native audio catalog on app mount
   useEffect(() => {
-    const loadProgress = async () => {
-      setLoading(true);
-      try {
-        if (user && !isGuest) {
-          // Load from Supabase
-          let { data: progressData, error: progressError } = await supabase
-            .from('user_progress')
-            .select('*')
-            .eq('id', user.id)
-            .single();
-
-          // If no progress record exists, create one (lazy initialization)
-          if (progressError && progressError.code === 'PGRST116') {
-            console.log('Creating user_progress for new user...');
-            const { data: newProgress, error: insertError } = await supabase
-              .from('user_progress')
-              .insert({ id: user.id })
-              .select()
-              .single();
-            
-            if (insertError) {
-              console.error('Error creating user_progress:', insertError);
-            } else {
-              progressData = newProgress;
-              progressError = null;
-            }
-          } else if (progressError) {
-            console.error('Error loading progress:', progressError);
-          }
-
-          // Load related data
-          const [completedLessonsRes, wordsLearnedRes, wordReviewsRes, favoritesRes, incorrectAnswersRes, badgesRes] = await Promise.all([
-            supabase.from('completed_lessons').select('lesson_id').eq('user_id', user.id),
-            supabase.from('words_learned').select('word_id').eq('user_id', user.id),
-            supabase.from('word_reviews').select('*').eq('user_id', user.id),
-            supabase.from('favorite_words').select('*').eq('user_id', user.id),
-            supabase.from('incorrect_answers').select('*').eq('user_id', user.id),
-            supabase.from('badges').select('*').eq('user_id', user.id),
-          ]);
-
-          const progress = progressData || {};
-          const wordReviewsMap: Record<string, WordReview> = {};
-          
-          (wordReviewsRes.data || []).forEach((wr: any) => {
-            wordReviewsMap[wr.word_id] = {
-              wordId: wr.word_id,
-              lastReviewed: wr.last_reviewed,
-              nextReview: wr.next_review,
-              easeFactor: parseFloat(wr.ease_factor),
-              interval: wr.interval_days,
-              repetitions: wr.repetitions,
-              correctCount: wr.correct_count,
-              incorrectCount: wr.incorrect_count,
-            };
-          });
-
-          const badgesMap = new Map((badgesRes.data || []).map((b: any) => [b.badge_id, b.earned_at]));
-          const badges = defaultBadges.map(badge => ({
-            ...badge,
-            earnedAt: badgesMap.get(badge.id) || null,
-          }));
-
-          setState({
-            points: progress.points || 0,
-            level: progress.level || 1,
-            currentStreak: progress.current_streak || 0,
-            longestStreak: progress.longest_streak || 0,
-            streakFreezeUsed: progress.streak_freeze_used || false,
-            lastLogin: progress.last_login,
-            totalStudyTime: progress.total_study_time || 0,
-            lastStudyDate: progress.last_study_date,
-            dailyProgress: progress.daily_progress || 0,
-            completedLessons: (completedLessonsRes.data || []).map((cl: any) => cl.lesson_id),
-            wordsLearned: (wordsLearnedRes.data || []).map((wl: any) => wl.word_id),
-            wordReviews: wordReviewsMap,
-            favorites: (favoritesRes.data || []).map((f: any) => ({
-              wordId: f.word_id,
-              addedAt: f.added_at,
-            })),
-            incorrectAnswers: (incorrectAnswersRes.data || []).map((ia: any) => ({
-              lessonId: ia.lesson_id,
-              questionId: ia.question_id,
-              timestamp: ia.timestamp,
-              question: ia.question,
-              userAnswer: ia.user_answer,
-              correctAnswer: ia.correct_answer,
-            })),
-            preferences: progress.preferences || defaultState.preferences,
-            badges,
-          });
-        } else {
-          // Load from localStorage
-          const saved = localStorage.getItem('chaldean-progress');
-          if (saved) {
-            const parsed = JSON.parse(saved);
-            setState({
-              ...defaultState,
-              ...parsed,
-              preferences: { ...defaultState.preferences, ...(parsed.preferences || {}) },
-              badges: parsed.badges || defaultBadges,
-            });
-          }
-        }
-      } catch (error) {
-        console.error('Error loading progress:', error);
-      } finally {
-        setLoading(false);
-      }
-    };
-
-    loadProgress();
-  }, [user, isGuest]);
-
-  // Save to Supabase or localStorage
-  const saveProgress = useCallback(async (newState: ProgressState) => {
-    if (user && !isGuest) {
-      try {
-        // Update user_progress
-        await supabase
-          .from('user_progress')
-          .upsert({
-            id: user.id,
-            points: newState.points,
-            level: newState.level,
-            current_streak: newState.currentStreak,
-            longest_streak: newState.longestStreak,
-            streak_freeze_used: newState.streakFreezeUsed,
-            last_login: newState.lastLogin,
-            total_study_time: newState.totalStudyTime,
-            last_study_date: newState.lastStudyDate,
-            daily_progress: newState.dailyProgress,
-            preferences: newState.preferences,
-          });
-
-        // Sync badges
-        const earnedBadges = newState.badges.filter(b => b.earnedAt);
-        if (earnedBadges.length > 0) {
-          await supabase.from('badges').upsert(
-            earnedBadges.map(badge => ({
-              user_id: user.id,
-              badge_id: badge.id,
-              earned_at: badge.earnedAt,
-            })),
-            { onConflict: 'user_id,badge_id' }
-          );
-        }
-      } catch (error) {
-        console.error('Error saving progress to Supabase:', error);
-      }
-    } else {
-      // Save to localStorage
-      localStorage.setItem('chaldean-progress', JSON.stringify(newState));
-    }
-  }, [user]);
-
-  // SM-2 Spaced Repetition Algorithm
-  const calculateNextReview = useCallback((quality: number, review: WordReview): Partial<WordReview> => {
-    let { easeFactor, interval, repetitions } = review;
-    
-    if (quality >= 3) {
-      if (repetitions === 0) {
-        interval = 1;
-      } else if (repetitions === 1) {
-        interval = 6;
-      } else {
-        interval = Math.round(interval * easeFactor);
-      }
-      repetitions += 1;
-    } else {
-      repetitions = 0;
-      interval = 1;
-    }
-    
-    easeFactor = easeFactor + (0.1 - (5 - quality) * (0.08 + (5 - quality) * 0.02));
-    if (easeFactor < 1.3) easeFactor = 1.3;
-    
-    const nextReview = new Date();
-    nextReview.setDate(nextReview.getDate() + interval);
-    
-    return {
-      easeFactor,
-      interval,
-      repetitions,
-      lastReviewed: new Date().toISOString(),
-      nextReview: nextReview.toISOString(),
-    };
+    loadAudioCatalog();
   }, []);
 
-  const checkStreak = useCallback(async () => {
-    setState(prev => {
-      const today = new Date().toDateString();
-      const lastLogin = prev.lastLogin;
-      
-      if (lastLogin === today) return prev;
-
-      let newStreak = 1;
-      let streakFreezeUsed = prev.streakFreezeUsed;
-      
-      if (lastLogin) {
-        const yesterday = new Date();
-        yesterday.setDate(yesterday.getDate() - 1);
-        const twoDaysAgo = new Date();
-        twoDaysAgo.setDate(twoDaysAgo.getDate() - 2);
-        
-        if (lastLogin === yesterday.toDateString()) {
-          newStreak = prev.currentStreak + 1;
-        } else if (lastLogin === twoDaysAgo.toDateString() && !prev.streakFreezeUsed) {
-          newStreak = prev.currentStreak + 1;
-          streakFreezeUsed = true;
-        } else {
-          newStreak = 1;
-          streakFreezeUsed = false;
-        }
-      }
-
-      const longestStreak = Math.max(prev.longestStreak, newStreak);
-      const updatedBadges = [...prev.badges];
-      
-      if (newStreak >= 7) {
-        const badge = updatedBadges.find(b => b.id === 'week-streak');
-        if (badge && !badge.earnedAt) {
-          badge.earnedAt = new Date().toISOString();
-          if (user) {
-            supabase.from('badges').upsert({
-              user_id: user.id,
-              badge_id: badge.id,
-              earned_at: badge.earnedAt,
-            });
-          }
-        }
-      }
-      if (newStreak >= 30) {
-        const badge = updatedBadges.find(b => b.id === 'month-streak');
-        if (badge && !badge.earnedAt) {
-          badge.earnedAt = new Date().toISOString();
-          if (user) {
-            supabase.from('badges').upsert({
-              user_id: user.id,
-              badge_id: badge.id,
-              earned_at: badge.earnedAt,
-            });
-          }
-        }
-      }
-
-      const newState = {
-        ...prev,
-        currentStreak: newStreak,
-        longestStreak,
-        lastLogin: today,
-        streakFreezeUsed,
-        badges: updatedBadges,
-      };
-      
-      saveProgress(newState);
-      return newState;
-    });
-  }, [user, saveProgress]);
-
+  // Persist locally on every change
   useEffect(() => {
-    if (!loading) {
-      checkStreak();
+    try {
+      localStorage.setItem(STORAGE_KEY_V2, JSON.stringify(state));
+    } catch {
+      // ignore quota errors
     }
-  }, [loading, checkStreak]);
+  }, [state]);
 
-  const addPoints = useCallback(async (amount: number) => {
-    setState(prev => {
-      const newPoints = prev.points + amount;
-      const newLevel = Math.floor(newPoints / 1000) + 1;
-      const newState = { ...prev, points: newPoints, level: newLevel };
-      saveProgress(newState);
-      return newState;
-    });
-  }, [saveProgress]);
+  // Reset dailyProgress cleanly if a new calendar day started
+  useEffect(() => {
+    const today = todayIso();
+    if (state.lastStudyDate && state.lastStudyDate !== today && state.dailyProgress > 0) {
+      setState((prev) => ({ ...prev, dailyProgress: 0 }));
+    }
+  }, [state.lastStudyDate, state.dailyProgress]);
 
-  const completeLesson = useCallback(async (lessonId: number) => {
-    setState(prev => {
-      if (prev.completedLessons.includes(lessonId)) return prev;
-      
-      const today = new Date().toDateString();
-      const dailyProgress = prev.lastStudyDate === today ? prev.dailyProgress + 1 : 1;
-      
-      const updatedBadges = [...prev.badges];
-      const firstLesson = updatedBadges.find(b => b.id === 'first-lesson');
-      if (firstLesson && !firstLesson.earnedAt) {
-        firstLesson.earnedAt = new Date().toISOString();
-        if (user) {
-          supabase.from('badges').upsert({
-            user_id: user.id,
-            badge_id: firstLesson.id,
-            earned_at: firstLesson.earnedAt,
+  // Pull & merge cloud snapshot when user signs in
+  useEffect(() => {
+    if (!user) {
+      hydratedUserRef.current = null;
+      setSyncState('guest');
+      return;
+    }
+
+    if (hydratedUserRef.current === user.id) return;
+    hydratedUserRef.current = user.id;
+
+    let cancelled = false;
+    setSyncState('syncing');
+
+    fetchCloudSnapshot(user.id, user.email)
+      .then(async (snapshot) => {
+        if (cancelled) return;
+        if (snapshot) {
+          setProfileState(snapshot.profile);
+          if (snapshot.display) hydrateDisplay(snapshot.display);
+
+          const merged = mergeProgressStates(stateRef.current, snapshot.progress);
+          const withBadges = { ...merged, badges: applyBadges(merged) };
+          setState(withBadges);
+
+          const ok = await pushProgressToCloud(user.id, withBadges, {
+            theme,
+            textScale,
+            showScript,
+            audioEnabled,
+            fallbackTts,
           });
-        }
-      }
-      
-      const newState = {
-        ...prev,
-        completedLessons: [...prev.completedLessons, lessonId],
-        dailyProgress,
-        lastStudyDate: today,
-        badges: updatedBadges,
-      };
-
-      if (user) {
-        supabase.from('completed_lessons').insert({
-          user_id: user.id,
-          lesson_id: lessonId,
-        });
-      }
-      
-      saveProgress(newState);
-      return newState;
-    });
-  }, [user, saveProgress]);
-
-  const addWordToReview = useCallback(async (wordId: string) => {
-    setState(prev => {
-      if (prev.wordsLearned.includes(wordId)) return prev;
-      
-      const updatedBadges = [...prev.badges];
-      const newWordsLearned = [...prev.wordsLearned, wordId];
-      
-      if (newWordsLearned.length >= 100) {
-        const badge = updatedBadges.find(b => b.id === 'hundred-words');
-        if (badge && !badge.earnedAt) {
-          badge.earnedAt = new Date().toISOString();
-          if (user) {
-            supabase.from('badges').upsert({
-              user_id: user.id,
-              badge_id: badge.id,
-              earned_at: badge.earnedAt,
-            });
+          if (!cancelled) {
+            setSyncState(ok ? 'synced' : 'offline');
+            if (ok) setLastSyncedAt(new Date().toISOString());
           }
+        } else {
+          setSyncState('offline');
         }
-      }
-      
-      const nextReview = new Date();
-      nextReview.setDate(nextReview.getDate() + 1);
-      
-      const newReview: WordReview = {
-        wordId,
-        lastReviewed: new Date().toISOString(),
-        nextReview: nextReview.toISOString(),
-        easeFactor: 2.5,
-        interval: 1,
-        repetitions: 0,
-        correctCount: 0,
-        incorrectCount: 0,
-      };
+      })
+      .catch(() => {
+        if (!cancelled) setSyncState('offline');
+      });
 
-      if (user) {
-        supabase.from('words_learned').insert({ user_id: user.id, word_id: wordId });
-        supabase.from('word_reviews').upsert({
-          user_id: user.id,
-          word_id: wordId,
-          last_reviewed: newReview.lastReviewed,
-          next_review: newReview.nextReview,
-          ease_factor: newReview.easeFactor,
-          interval_days: newReview.interval,
-          repetitions: newReview.repetitions,
-          correct_count: newReview.correctCount,
-          incorrect_count: newReview.incorrectCount,
+    return () => {
+      cancelled = true;
+    };
+  }, [user, setProfileState, hydrateDisplay, theme, textScale, showScript, audioEnabled, fallbackTts]);
+
+  // Debounced cloud push whenever progress or display settings change while signed in
+  useEffect(() => {
+    if (!user || hydratedUserRef.current !== user.id) return;
+
+    if (syncTimerRef.current) window.clearTimeout(syncTimerRef.current);
+    syncTimerRef.current = window.setTimeout(async () => {
+      setSyncState('syncing');
+      const ok = await pushProgressToCloud(user.id, stateRef.current, {
+        theme,
+        textScale,
+        showScript,
+        audioEnabled,
+        fallbackTts,
+      });
+      setSyncState(ok ? 'synced' : 'offline');
+      if (ok) setLastSyncedAt(new Date().toISOString());
+    }, 1400);
+
+    return () => {
+      if (syncTimerRef.current) window.clearTimeout(syncTimerRef.current);
+    };
+  }, [state, user, theme, textScale, showScript, audioEnabled, fallbackTts]);
+
+  const triggerCloudSync = useCallback(async () => {
+    if (!user) return;
+    setSyncState('syncing');
+    const ok = await pushProgressToCloud(user.id, stateRef.current, {
+      theme,
+      textScale,
+      showScript,
+      audioEnabled,
+      fallbackTts,
+    });
+    setSyncState(ok ? 'synced' : 'offline');
+    if (ok) setLastSyncedAt(new Date().toISOString());
+  }, [user, theme, textScale, showScript, audioEnabled, fallbackTts]);
+
+  const addPoints = useCallback((amount: number, source?: 'practice' | 'review' | 'script') => {
+    setState((prev) => {
+      const next = bumpStreakAndActivity(prev, {
+        xp: amount,
+        reviews: source === 'review' ? 1 : 0,
+      });
+      const updated: ProgressState = {
+        ...next,
+        practiceSessionsCompleted:
+          source === 'practice'
+            ? prev.practiceSessionsCompleted + 1
+            : prev.practiceSessionsCompleted,
+      };
+      return { ...updated, badges: applyBadges(updated) };
+    });
+  }, []);
+
+  const completeLesson = useCallback(
+    (lessonId: number, score = 100, xpReward = 100, minutes = 2) => {
+      setState((prev) => {
+        const alreadyDone = prev.completedLessons.includes(lessonId);
+        const earnedXp = alreadyDone ? Math.round(xpReward * 0.4) : xpReward;
+        const bumped = bumpStreakAndActivity(prev, {
+          xp: earnedXp,
+          lessons: 1,
+          minutes: Math.max(1, minutes),
         });
-      }
-      
-      const newState = {
+        const next: ProgressState = {
+          ...bumped,
+          completedLessons: alreadyDone
+            ? prev.completedLessons
+            : [...prev.completedLessons, lessonId],
+          lessonScores: {
+            ...prev.lessonScores,
+            [lessonId]: Math.max(prev.lessonScores[lessonId] ?? 0, score),
+          },
+        };
+        return { ...next, badges: applyBadges(next) };
+      });
+    },
+    []
+  );
+
+  const addWordToReview = useCallback((wordId: string, dueImmediately = false) => {
+    setState((prev) => {
+      if (prev.wordReviews[wordId]) return prev;
+      const now = Date.now();
+      const nextReviewAt = dueImmediately
+        ? new Date(now).toISOString()
+        : new Date(now + 86400000).toISOString();
+
+      const wordsLearned = prev.wordsLearned.includes(wordId)
+        ? prev.wordsLearned
+        : [...prev.wordsLearned, wordId];
+
+      const next: ProgressState = {
         ...prev,
-        wordsLearned: newWordsLearned,
+        wordsLearned,
         wordReviews: {
           ...prev.wordReviews,
-          [wordId]: newReview,
+          [wordId]: {
+            wordId,
+            lastReviewed: new Date(now).toISOString(),
+            nextReview: nextReviewAt,
+            easeFactor: 2.5,
+            interval: 1,
+            repetitions: 0,
+            correctCount: 0,
+            incorrectCount: 0,
+          },
         },
-        badges: updatedBadges,
       };
-      
-      saveProgress(newState);
-      return newState;
+      return { ...next, badges: applyBadges(next) };
     });
-  }, [user, saveProgress]);
+  }, []);
 
-  const updateWordReview = useCallback(async (wordId: string, quality: number) => {
-    setState(prev => {
+  const updateWordReview = useCallback((wordId: string, quality: number) => {
+    setState((prev) => {
       const review = prev.wordReviews[wordId];
       if (!review) return prev;
-      
-      const updates = calculateNextReview(quality, review);
-      const updatedReview = {
-        ...review,
-        ...updates,
-        correctCount: quality >= 3 ? review.correctCount + 1 : review.correctCount,
-        incorrectCount: quality < 3 ? review.incorrectCount + 1 : review.incorrectCount,
-      };
 
-      if (user) {
-        supabase.from('word_reviews').upsert({
-          user_id: user.id,
-          word_id: wordId,
-          last_reviewed: updatedReview.lastReviewed,
-          next_review: updatedReview.nextReview,
-          ease_factor: updatedReview.easeFactor,
-          interval_days: updatedReview.interval,
-          repetitions: updatedReview.repetitions,
-          correct_count: updatedReview.correctCount,
-          incorrect_count: updatedReview.incorrectCount,
-        });
-      }
-      
-      const newState = {
-        ...prev,
+      const updates = computeNextSm2(quality, review);
+      const bumped = bumpStreakAndActivity(prev, {
+        xp: quality >= 3 ? 10 : 5,
+        reviews: 1,
+      });
+
+      const next: ProgressState = {
+        ...bumped,
         wordReviews: {
           ...prev.wordReviews,
-          [wordId]: updatedReview,
+          [wordId]: {
+            ...review,
+            ...updates,
+            correctCount: quality >= 3 ? review.correctCount + 1 : review.correctCount,
+            incorrectCount: quality < 3 ? review.incorrectCount + 1 : review.incorrectCount,
+          },
         },
       };
-      
-      saveProgress(newState);
-      return newState;
+      return { ...next, badges: applyBadges(next) };
     });
-  }, [user, calculateNextReview, saveProgress]);
+  }, []);
 
-  const toggleFavorite = useCallback(async (wordId: string) => {
-    setState(prev => {
-      const isFav = prev.favorites.some(f => f.wordId === wordId);
-      
-      if (user) {
-        if (isFav) {
-          supabase.from('favorite_words').delete().eq('user_id', user.id).eq('word_id', wordId);
-        } else {
-          supabase.from('favorite_words').insert({
-            user_id: user.id,
-            word_id: wordId,
-          });
-        }
-      }
-      
-      const newState = isFav
-        ? {
+  const previewReviewInterval = useCallback(
+    (wordId: string, quality: number) => {
+      const review = state.wordReviews[wordId];
+      if (!review) return 1;
+      const res = computeNextSm2(quality, review);
+      return res.interval ?? 1;
+    },
+    [state.wordReviews]
+  );
+
+  const toggleFavorite = useCallback(
+    (wordId: string) => {
+      setState((prev) => {
+        const exists = prev.favorites.some((f) => f.wordId === wordId);
+        if (exists) {
+          if (user) removeFavoriteFromCloud(user.id, wordId);
+          return {
             ...prev,
-            favorites: prev.favorites.filter(f => f.wordId !== wordId),
-          }
-        : {
-            ...prev,
-            favorites: [...prev.favorites, { wordId, addedAt: new Date().toISOString() }],
+            favorites: prev.favorites.filter((f) => f.wordId !== wordId),
           };
-      
-      saveProgress(newState);
-      return newState;
-    });
-  }, [user, saveProgress]);
+        }
+        return {
+          ...prev,
+          favorites: [...prev.favorites, { wordId, addedAt: new Date().toISOString() }],
+        };
+      });
+    },
+    [user]
+  );
 
-  const isFavorite = useCallback((wordId: string) => {
-    return state.favorites.some(f => f.wordId === wordId);
-  }, [state.favorites]);
+  const isFavorite = useCallback(
+    (wordId: string) => state.favorites.some((f) => f.wordId === wordId),
+    [state.favorites]
+  );
 
-  const addIncorrectAnswer = useCallback(async (answer: IncorrectAnswer) => {
-    setState(prev => {
-      const newState = {
-        ...prev,
-        incorrectAnswers: [...prev.incorrectAnswers, answer],
+  const addIncorrectAnswer = useCallback((answer: IncorrectAnswer) => {
+    setState((prev) => ({
+      ...prev,
+      incorrectAnswers: [...prev.incorrectAnswers.slice(-99), answer],
+    }));
+  }, []);
+
+  const clearIncorrectAnswers = useCallback(() => {
+    setState((prev) => ({ ...prev, incorrectAnswers: [] }));
+  }, []);
+
+  const markLetterMastered = useCallback((letterId: string) => {
+    setState((prev) => {
+      if (prev.masteredLetters.includes(letterId)) return prev;
+      const bumped = bumpStreakAndActivity(prev, { xp: 15 });
+      const next: ProgressState = {
+        ...bumped,
+        masteredLetters: [...prev.masteredLetters, letterId],
       };
-
-      if (user) {
-        supabase.from('incorrect_answers').insert({
-          user_id: user.id,
-          lesson_id: answer.lessonId,
-          question_id: answer.questionId,
-          question: answer.question,
-          user_answer: answer.userAnswer,
-          correct_answer: answer.correctAnswer,
-          timestamp: answer.timestamp,
-        });
-      }
-      
-      saveProgress(newState);
-      return newState;
+      return { ...next, badges: applyBadges(next) };
     });
-  }, [user, saveProgress]);
+  }, []);
 
-  const clearIncorrectAnswers = useCallback(async () => {
-    setState(prev => {
-      const newState = {
-        ...prev,
-        incorrectAnswers: [],
-      };
-
-      if (user) {
-        supabase.from('incorrect_answers').delete().eq('user_id', user.id);
-      }
-      
-      saveProgress(newState);
-      return newState;
-    });
-  }, [user, saveProgress]);
-
-  const updatePreferences = useCallback(async (prefs: Partial<UserPreferences>) => {
-    setState(prev => {
-      const newState = {
-        ...prev,
-        preferences: { ...prev.preferences, ...prefs },
-      };
-      saveProgress(newState);
-      return newState;
-    });
-  }, [saveProgress]);
-
-  const addStudyTime = useCallback(async (minutes: number) => {
-    setState(prev => {
-      const newState = {
-        ...prev,
-        totalStudyTime: prev.totalStudyTime + minutes,
-      };
-      saveProgress(newState);
-      return newState;
-    });
-  }, [saveProgress]);
+  const updatePreferences = useCallback((prefs: Partial<UserPreferences>) => {
+    setState((prev) => ({
+      ...prev,
+      preferences: { ...prev.preferences, ...prefs },
+    }));
+  }, []);
 
   const getWordsToReview = useCallback(() => {
     const now = new Date().toISOString();
     return Object.values(state.wordReviews)
-      .filter(review => review.nextReview <= now)
-      .map(review => review.wordId);
+      .filter((review) => review.nextReview <= now)
+      .map((review) => review.wordId);
   }, [state.wordReviews]);
 
-  const exportProgress = useCallback(() => {
-    return JSON.stringify(state, null, 2);
-  }, [state]);
+  const exportProgress = useCallback(() => JSON.stringify(state, null, 2), [state]);
 
   const importProgress = useCallback((data: string) => {
     try {
       const parsed = JSON.parse(data);
-      const newState = {
-        ...defaultState,
-        ...parsed,
-        preferences: { ...defaultState.preferences, ...(parsed.preferences || {}) },
-      };
-      setState(newState);
-      saveProgress(newState);
-    } catch (error) {
-      console.error('Failed to import progress:', error);
-      alert('Failed to import progress. Invalid data format.');
+      const next: ProgressState =
+        parsed.version === 2
+          ? {
+              ...defaultState,
+              ...parsed,
+              preferences: { ...defaultState.preferences, ...(parsed.preferences || {}) },
+            }
+          : migrateLegacyProgress(parsed);
+
+      setState({ ...next, badges: applyBadges(next) });
+      return { ok: true };
+    } catch {
+      return { ok: false, error: 'Invalid backup JSON format.' };
     }
-  }, [saveProgress]);
+  }, []);
 
-  const resetProgress = useCallback(async () => {
-    if (confirm('Are you sure you want to reset all progress? This cannot be undone.')) {
-      if (user) {
-        await Promise.all([
-          supabase.from('completed_lessons').delete().eq('user_id', user.id),
-          supabase.from('words_learned').delete().eq('user_id', user.id),
-          supabase.from('word_reviews').delete().eq('user_id', user.id),
-          supabase.from('favorite_words').delete().eq('user_id', user.id),
-          supabase.from('incorrect_answers').delete().eq('user_id', user.id),
-          supabase.from('badges').delete().eq('user_id', user.id),
-          supabase.from('user_progress').update({
-            points: 0,
-            level: 1,
-            current_streak: 0,
-            longest_streak: 0,
-            streak_freeze_used: false,
-            last_login: null,
-            total_study_time: 0,
-            last_study_date: null,
-            daily_progress: 0,
-            preferences: defaultState.preferences,
-          }).eq('id', user.id),
-        ]);
-      } else {
-        localStorage.removeItem('chaldean-progress');
-      }
-      setState(defaultState);
-    }
-  }, [user]);
+  const resetProgress = useCallback(() => {
+    setState(defaultState);
+  }, []);
 
-  const value = useMemo(() => ({
-    ...state,
-    loading,
-    addPoints,
-    completeLesson,
-    checkStreak,
-    addWordToReview,
-    updateWordReview,
-    toggleFavorite,
-    isFavorite,
-    addIncorrectAnswer,
-    clearIncorrectAnswers,
-    updatePreferences,
-    addStudyTime,
-    getWordsToReview,
-    exportProgress,
-    importProgress,
-    resetProgress,
-  }), [
-    state,
-    loading,
-    addPoints,
-    completeLesson,
-    checkStreak,
-    addWordToReview,
-    updateWordReview,
-    toggleFavorite,
-    isFavorite,
-    addIncorrectAnswer,
-    clearIncorrectAnswers,
-    updatePreferences,
-    addStudyTime,
-    getWordsToReview,
-    exportProgress,
-    importProgress,
-    resetProgress,
-  ]);
-
-  return (
-    <ProgressContext.Provider value={value}>
-      {children}
-    </ProgressContext.Provider>
+  const value = useMemo(
+    () => ({
+      ...state,
+      syncState,
+      lastSyncedAt,
+      addPoints,
+      completeLesson,
+      addWordToReview,
+      updateWordReview,
+      previewReviewInterval,
+      toggleFavorite,
+      isFavorite,
+      addIncorrectAnswer,
+      clearIncorrectAnswers,
+      markLetterMastered,
+      updatePreferences,
+      getWordsToReview,
+      exportProgress,
+      importProgress,
+      resetProgress,
+      triggerCloudSync,
+    }),
+    [
+      state,
+      syncState,
+      lastSyncedAt,
+      addPoints,
+      completeLesson,
+      addWordToReview,
+      updateWordReview,
+      previewReviewInterval,
+      toggleFavorite,
+      isFavorite,
+      addIncorrectAnswer,
+      clearIncorrectAnswers,
+      markLetterMastered,
+      updatePreferences,
+      getWordsToReview,
+      exportProgress,
+      importProgress,
+      resetProgress,
+      triggerCloudSync,
+    ]
   );
+
+  return <ProgressContext.Provider value={value}>{children}</ProgressContext.Provider>;
 }
 
 export function useProgress() {
-  const context = useContext(ProgressContext);
-  if (context === undefined) {
-    throw new Error('useProgress must be used within a ProgressProvider');
-  }
-  return context;
+  const ctx = useContext(ProgressContext);
+  if (!ctx) throw new Error('useProgress must be used within ProgressProvider');
+  return ctx;
 }

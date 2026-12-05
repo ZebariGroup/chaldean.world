@@ -1,369 +1,762 @@
-import { useState, useEffect } from 'react';
-import { useParams, useNavigate } from 'react-router-dom';
-import { useLessons, Lesson } from '../hooks/useLessons';
+import { useState, useEffect, useMemo, useCallback } from 'react';
+import { useParams, useNavigate, Link } from 'react-router-dom';
+import {
+  ArrowLeft,
+  ArrowRight,
+  CheckCircle2,
+  XCircle,
+  RotateCcw,
+  Sparkles,
+  Lightbulb,
+  BookOpen,
+  Cloud,
+} from 'lucide-react';
+import { getLessonById, getNextLessonId, getUnitForLesson } from '../data/units';
+import { findDictionaryWord } from '../data/dictionary';
 import { useProgress } from '../context/ProgressContext';
-import { IconRenderer } from '../components/icons/IconRenderer';
-import { playWordAudio } from '../utils/audioPlayback';
+import { useTheme } from '../context/ThemeContext';
+import { useAuth } from '../context/AuthContext';
+import { checkChaldeanAnswer, formatSyllables } from '../utils/phonetics';
+import AudioButton from '../components/AudioButton';
+import type { LessonQuestion } from '../types';
 
 type LessonPhase = 'intro' | 'learning' | 'quiz' | 'completed';
 
 export default function LessonRunner() {
   const { lessonId } = useParams();
   const navigate = useNavigate();
-  const { completeLesson, addPoints, addWordToReview, addIncorrectAnswer, addStudyTime } = useProgress();
-  const { fetchLessonById } = useLessons();
-  
-  const [lesson, setLesson] = useState<Lesson | null>(null);
-  const [loading, setLoading] = useState(true);
-  
+  const {
+    completeLesson,
+    addWordToReview,
+    addIncorrectAnswer,
+    currentStreak,
+  } = useProgress();
+  const { showScript } = useTheme();
+  const { user, openAuthModal } = useAuth();
+
+  const numericId = Number(lessonId);
+  const lesson = getLessonById(numericId);
+  const unit = getUnitForLesson(numericId);
+  const nextLessonId = getNextLessonId(numericId);
+
   const [phase, setPhase] = useState<LessonPhase>('intro');
-  
-  // Learning Phase State
-  const [currentCardIndex, setCurrentCardIndex] = useState(0);
-  const [isCardFlipped, setIsCardFlipped] = useState(false);
+  const [cardIndex, setCardIndex] = useState(0);
+  const [flipped, setFlipped] = useState(false);
 
-  // Quiz Phase State
-  const [currentQuestionIndex, setCurrentQuestionIndex] = useState(0);
-  const [selectedOption, setSelectedOption] = useState<string | null>(null);
-  const [isCorrect, setIsCorrect] = useState<boolean | null>(null);
-  const [startTime] = useState(Date.now());
+  // Quiz state (supports mistake retry loop!)
+  const [questionQueue, setQuestionQueue] = useState<LessonQuestion[]>([]);
+  const [qIndex, setQIndex] = useState(0);
+  const [selectedOption, setSelectedOption] = useState('');
+  const [useWordBank, setUseWordBank] = useState(false);
+  const [feedback, setFeedback] = useState<{
+    correct: boolean;
+    note?: string;
+    expected: string;
+  } | null>(null);
+  const [firstPassCorrect, setFirstPassCorrect] = useState(0);
+  const [isRetryRound, setIsRetryRound] = useState(false);
+  const [missedIds, setMissedIds] = useState<number[]>([]);
+  const [startTime, setStartTime] = useState(() => Date.now());
+  const [finalScore, setFinalScore] = useState(100);
 
-  // Fetch lesson on mount
+  // Reset cleanly whenever lessonId changes
   useEffect(() => {
-    const loadLesson = async () => {
-      if (!lessonId) return;
-      setLoading(true);
-      const lessonData = await fetchLessonById(Number(lessonId));
-      setLesson(lessonData);
-      setLoading(false);
-    };
-    loadLesson();
-  }, [lessonId, fetchLessonById]);
+    setPhase('intro');
+    setCardIndex(0);
+    setFlipped(false);
+    setQuestionQueue(lesson ? [...lesson.content] : []);
+    setQIndex(0);
+    setSelectedOption('');
+    setUseWordBank(false);
+    setFeedback(null);
+    setFirstPassCorrect(0);
+    setIsRetryRound(false);
+    setMissedIds([]);
+    setStartTime(Date.now());
+  }, [numericId, lesson]);
 
-  // Add words to review system when learning
+  // Register lesson vocabulary into SM-2 spaced repetition using stable dictionary IDs
   useEffect(() => {
     if (phase === 'learning' && lesson) {
-      lesson.vocabulary.forEach(word => {
-        // Use word as ID (dictionary entries are linked by word)
-        addWordToReview(word.word);
+      lesson.vocabulary.forEach((v) => {
+        const match = findDictionaryWord(v.word);
+        if (match) {
+          addWordToReview(match.id);
+        }
       });
-      
-      // Pre-load audio hints if any (optional enhancement, not strictly necessary)
     }
   }, [phase, lesson, addWordToReview]);
 
-  const speakWord = (text: string) => {
-    // Try to find the full entry in lesson vocabulary to check for native audio
-    // We construct a partial DictionaryEntry since we might not have all fields, 
-    // but playWordAudio mainly needs word/translation/script for the key.
-    const vocabWord = lesson?.vocabulary.find(v => v.word === text);
-    
-    if (vocabWord) {
-      // Construct a minimal compatible object for playWordAudio
-      const entry = {
-        word: vocabWord.word,
-        translation: vocabWord.translation,
-        script: vocabWord.script || '', // Ensure script is present
-        // Add other fields to satisfy type if needed, but playWordAudio only needs these for key building
-        phonetic: vocabWord.phonetic,
-        categories: [],
-        arabic: '',
-        arabic_phonetic: ''
-      };
-      
-      playWordAudio(entry);
+  const currentQuestion = questionQueue[qIndex];
+
+  // Build helpful word-bank tiles for translation questions so mobile learners aren't forced to type
+  const wordBankChoices = useMemo(() => {
+    if (!lesson || !currentQuestion || currentQuestion.type !== 'translation') return [];
+    const correct = currentQuestion.correctAnswer;
+    const distractors = lesson.vocabulary
+      .map((v) => v.word)
+      .filter((w) => w.toLowerCase() !== correct.toLowerCase())
+      .slice(0, 5);
+    return Array.from(new Set([correct, ...distractors])).sort((a, b) =>
+      a.localeCompare(b)
+    );
+  }, [lesson, currentQuestion]);
+
+  const handleCheck = useCallback(() => {
+    if (!lesson || !currentQuestion || !selectedOption.trim() || feedback) return;
+
+    const result =
+      currentQuestion.type === 'multiple-choice'
+        ? {
+            isCorrect:
+              selectedOption.trim().toLowerCase() ===
+              currentQuestion.correctAnswer.trim().toLowerCase(),
+            isExact: true,
+          }
+        : checkChaldeanAnswer(
+            selectedOption,
+            currentQuestion.correctAnswer,
+            currentQuestion.acceptedAnswers
+          );
+
+    setFeedback({
+      correct: result.isCorrect,
+      note: result.note,
+      expected: currentQuestion.correctAnswer,
+    });
+
+    if (result.isCorrect) {
+      if (!isRetryRound) {
+        setFirstPassCorrect((c) => c + 1);
+      }
     } else {
-      // Fallback
-      import('../utils/speech').then(({ speak }) => {
-        speak(text, { rate: 0.85 });
+      if (!isRetryRound) {
+        setMissedIds((prev) =>
+          prev.includes(currentQuestion.id) ? prev : [...prev, currentQuestion.id]
+        );
+      }
+      addIncorrectAnswer({
+        lessonId: lesson.id,
+        questionId: currentQuestion.id,
+        timestamp: new Date().toISOString(),
+        question: currentQuestion.question,
+        userAnswer: selectedOption,
+        correctAnswer: currentQuestion.correctAnswer,
       });
     }
-  };
+  }, [lesson, currentQuestion, selectedOption, feedback, isRetryRound, addIncorrectAnswer]);
 
-  if (loading) {
-    return <div className="text-center py-12">Loading lesson...</div>;
-  }
+  const handleContinue = useCallback(() => {
+    if (!lesson) return;
+
+    if (qIndex < questionQueue.length - 1) {
+      setQIndex((i) => i + 1);
+      setSelectedOption('');
+      setFeedback(null);
+      return;
+    }
+
+    // If first pass had mistakes, run a short mastery retry round!
+    if (!isRetryRound && missedIds.length > 0) {
+      const retryQuestions = lesson.content.filter((q) => missedIds.includes(q.id));
+      setQuestionQueue(retryQuestions);
+      setQIndex(0);
+      setIsRetryRound(true);
+      setSelectedOption('');
+      setFeedback(null);
+      return;
+    }
+
+    const totalBase = Math.max(1, lesson.content.length);
+    const pct = Math.round((firstPassCorrect / totalBase) * 100);
+    setFinalScore(pct);
+    const minutes = Math.max(1, Math.round((Date.now() - startTime) / 60000));
+    completeLesson(lesson.id, pct, lesson.xpReward, minutes);
+    setPhase('completed');
+  }, [
+    lesson,
+    qIndex,
+    questionQueue.length,
+    isRetryRound,
+    missedIds,
+    firstPassCorrect,
+    startTime,
+    completeLesson,
+  ]);
+
+  // Keyboard shortcuts for accessibility (1-4 for options, Enter to check/continue)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (phase === 'learning') {
+        if (e.key === ' ' && (e.target as HTMLElement)?.tagName !== 'BUTTON') {
+          e.preventDefault();
+          setFlipped((f) => !f);
+        }
+      } else if (phase === 'quiz' && currentQuestion) {
+        if (
+          currentQuestion.type === 'multiple-choice' &&
+          currentQuestion.options &&
+          !feedback &&
+          ['1', '2', '3', '4'].includes(e.key)
+        ) {
+          const idx = Number(e.key) - 1;
+          if (currentQuestion.options[idx]) {
+            setSelectedOption(currentQuestion.options[idx]);
+          }
+        }
+        if (e.key === 'Enter') {
+          if (feedback) {
+            e.preventDefault();
+            handleContinue();
+          } else if (selectedOption.trim()) {
+            e.preventDefault();
+            handleCheck();
+          }
+        }
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [phase, currentQuestion, feedback, selectedOption, handleCheck, handleContinue]);
 
   if (!lesson) {
-    return <div className="text-center py-12">Lesson not found</div>;
+    return (
+      <div className="max-w-xl mx-auto px-4 py-16 text-center space-y-4">
+        <h1 className="font-display text-2xl font-bold">Lesson not found</h1>
+        <Link
+          to="/lessons"
+          className="inline-flex items-center gap-2 px-5 py-3 rounded-xl bg-lapis-600 text-white font-bold"
+        >
+          <ArrowLeft className="w-4 h-4" /> Back to Guided Path
+        </Link>
+      </div>
+    );
   }
 
-  // --- Intro View ---
+  // --- Phase 1: Intro ---
   if (phase === 'intro') {
     return (
-      <div className="h-full flex items-center justify-center px-4">
-        <div className="max-w-2xl w-full text-center animate-fade-in">
-          <div className="mb-4 md:mb-6">
-            <IconRenderer icon={lesson.icon} className="w-20 h-20 md:w-24 md:h-24 text-blue-400 mx-auto" size={80} />
+      <div className="max-w-2xl mx-auto px-4 py-8 sm:py-12 animate-fade-in">
+        <Link
+          to="/lessons"
+          className="inline-flex items-center gap-1.5 text-sm font-semibold text-ink-500 dark:text-parchment-300 hover:text-lapis-600 mb-6"
+        >
+          <ArrowLeft className="w-4 h-4" /> Back to Guided Path
+        </Link>
+
+        <div className="rounded-3xl bg-white dark:bg-lapis-900 border border-parchment-200 dark:border-lapis-800 p-6 sm:p-10 shadow-card text-center">
+          <div className="w-16 h-16 rounded-3xl bg-lapis-50 dark:bg-lapis-800 border border-lapis-200 dark:border-lapis-700 mx-auto mb-5 flex items-center justify-center text-4xl">
+            {lesson.icon || '📚'}
           </div>
-          <h1 className="text-2xl md:text-4xl font-bold mb-3 md:mb-6">{lesson.title}</h1>
-          <p className="text-base md:text-xl text-gray-300 mb-6 md:mb-8">{lesson.description}</p>
-          <div className="bg-gradient-to-br from-gray-800 to-gray-800/50 p-5 md:p-6 rounded-2xl inline-block mb-6 md:mb-8 border border-gray-700">
-            <p className="text-xs md:text-sm text-gray-400 uppercase tracking-wider mb-2">You'll Learn</p>
-            <p className="text-2xl md:text-3xl font-bold text-blue-400">{lesson.vocabulary.length} Words</p>
+
+          {unit && (
+            <p className="text-xs font-extrabold uppercase tracking-wider text-lapis-600 dark:text-gold-400 mb-2">
+              Unit {unit.number} · {unit.title}
+            </p>
+          )}
+
+          <h1 className="font-display text-3xl sm:text-4xl font-bold mb-3">{lesson.title}</h1>
+          <p className="text-ink-600 dark:text-parchment-200 text-base sm:text-lg mb-6">
+            {lesson.description}
+          </p>
+
+          {/* Vocab Preview Chips */}
+          <div className="rounded-2xl bg-parchment-50 dark:bg-lapis-950/70 border border-parchment-200 dark:border-lapis-800 p-4 sm:p-5 mb-7 text-left">
+            <p className="text-xs font-bold uppercase tracking-wider text-ink-500 dark:text-parchment-300 mb-3 flex items-center gap-1.5">
+              <BookOpen className="w-3.5 h-3.5" />
+              Words in this lesson ({lesson.vocabulary.length})
+            </p>
+            <div className="flex flex-wrap gap-2">
+              {lesson.vocabulary.map((v, i) => (
+                <span
+                  key={`${v.word}-${i}`}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white dark:bg-lapis-900 border border-parchment-200 dark:border-lapis-700 text-sm"
+                >
+                  <strong className="text-lapis-700 dark:text-gold-300">{v.word}</strong>
+                  <span className="text-ink-500 dark:text-parchment-300">— {v.translation}</span>
+                </span>
+              ))}
+            </div>
           </div>
-          <div>
-            <button
-              onClick={() => setPhase('learning')}
-              className="w-full md:w-auto bg-gradient-to-r from-blue-600 to-blue-700 hover:from-blue-700 hover:to-blue-800 text-white font-bold py-4 md:py-4 px-8 md:px-12 rounded-2xl md:rounded-full text-lg transition-transform active:scale-95 md:hover:scale-105 shadow-lg"
-            >
-              Start Learning →
-            </button>
-          </div>
+
+          <button
+            type="button"
+            onClick={() => setPhase('learning')}
+            className="w-full sm:w-auto inline-flex items-center justify-center gap-2 py-4 px-10 rounded-2xl bg-lapis-600 hover:bg-lapis-700 text-white font-bold text-lg shadow-md transition-all active:scale-[0.99]"
+          >
+            <span>Start Lesson</span>
+            <ArrowRight className="w-5 h-5" />
+          </button>
         </div>
       </div>
     );
   }
 
-  // --- Learning / Flashcard View ---
+  // --- Phase 2: Vocabulary Flashcards ---
   if (phase === 'learning') {
-    const currentCard = lesson.vocabulary[currentCardIndex];
-    const progressPercentage = ((currentCardIndex + 1) / lesson.vocabulary.length) * 100;
+    const card = lesson.vocabulary[cardIndex];
+    const dictMatch = findDictionaryWord(card.word);
+    const pct = Math.round(((cardIndex + 1) / lesson.vocabulary.length) * 100);
 
     const handleNextCard = () => {
-      setIsCardFlipped(false);
-      if (currentCardIndex < lesson.vocabulary.length - 1) {
-        setTimeout(() => setCurrentCardIndex(prev => prev + 1), 150); // Small delay for flip reset
+      setFlipped(false);
+      if (cardIndex < lesson.vocabulary.length - 1) {
+        setCardIndex((i) => i + 1);
       } else {
         setPhase('quiz');
       }
     };
 
+    const handlePrevCard = () => {
+      if (cardIndex > 0) {
+        setFlipped(false);
+        setCardIndex((i) => i - 1);
+      }
+    };
+
     return (
-      <div className="h-full flex items-center justify-center px-4">
-        <div className="max-w-md w-full">
-          {/* Progress Bar for Flashcards */}
-          <div className="w-full bg-gray-700/50 rounded-full h-3 mb-4 md:mb-6 shadow-inner">
-            <div 
-              className="bg-gradient-to-r from-blue-500 to-blue-600 h-3 rounded-full transition-all duration-500 shadow-sm" 
-              style={{ width: `${progressPercentage}%` }}
-            ></div>
-          </div>
-
-          <div className="mb-4 md:mb-6 flex justify-between items-center text-xs md:text-sm">
-            <span className="font-medium text-gray-300">Card {currentCardIndex + 1} of {lesson.vocabulary.length}</span>
-            <span className="bg-blue-900/50 text-blue-200 px-3 py-1.5 rounded-full text-xs font-medium border border-blue-700/50">Flashcards</span>
-          </div>
-
-          {/* Card */}
-          <div 
-            className="relative min-h-[380px] max-h-[480px] h-[50vh] md:h-96 w-full cursor-pointer perspective-1000 group"
-            onClick={() => setIsCardFlipped(!isCardFlipped)}
+      <div className="max-w-xl mx-auto px-4 py-6 sm:py-10 animate-fade-in">
+        {/* Progress Header */}
+        <div className="flex items-center justify-between gap-3 mb-3">
+          <button
+            type="button"
+            onClick={() => navigate('/lessons')}
+            className="text-sm font-semibold text-ink-500 dark:text-parchment-300 hover:text-lapis-600 inline-flex items-center gap-1"
           >
-          <div className={`
-            w-full h-full transition-all duration-500 preserve-3d relative
-            ${isCardFlipped ? 'rotate-y-180' : ''}
-          `}>
-            {/* Front */}
-            <div className="absolute w-full h-full backface-hidden bg-gradient-to-br from-gray-800 to-gray-800/80 rounded-3xl md:rounded-2xl border-2 border-gray-700 flex flex-col items-center justify-center p-4 md:p-8 shadow-2xl active:border-blue-500 md:hover:border-blue-500 transition-colors overflow-hidden">
-              <span className="text-xs text-blue-400 font-semibold uppercase tracking-wider mb-3 bg-blue-500/10 px-3 py-1.5 rounded-full flex-shrink-0">Chaldean</span>
-              <h2 className="text-4xl sm:text-5xl md:text-6xl font-bold mb-2 md:mb-4 text-center font-serif break-words max-w-full">{currentCard.script}</h2>
-              <h3 className="text-xl sm:text-2xl md:text-3xl font-bold mb-3 md:mb-4 text-center text-gray-300 break-words max-w-full">{currentCard.word}</h3>
-              <div className="mt-auto pt-3 flex-shrink-0">
-                <p className="text-gray-500 text-xs sm:text-sm bg-gray-700/50 px-3 py-1.5 rounded-full">👆 Tap to see meaning</p>
-              </div>
-            </div>
-
-              {/* Back */}
-              <div 
-                className="absolute w-full h-full backface-hidden rotate-y-180 bg-gradient-to-br from-blue-900/30 to-gray-800 rounded-3xl md:rounded-2xl border-2 border-blue-500/50 flex flex-col items-center justify-center p-4 md:p-8 shadow-2xl overflow-hidden"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  speakWord(currentCard.word);
-                }}
-              >
-                <span className="text-xs text-blue-400 font-semibold uppercase tracking-wider mb-2 bg-blue-500/10 px-3 py-1.5 rounded-full flex-shrink-0">English</span>
-                <h3 className="text-2xl sm:text-3xl md:text-4xl font-bold mb-4 md:mb-6 text-center text-blue-400 break-words max-w-full">{currentCard.translation}</h3>
-                
-                <div className="w-16 h-px bg-gray-700 my-2 md:my-4 flex-shrink-0"></div>
-                
-                <span className="text-xs text-gray-400 uppercase tracking-wider mb-1 flex-shrink-0">Pronunciation</span>
-                <p className="text-lg sm:text-xl md:text-2xl italic text-gray-300 font-medium break-words max-w-full text-center">{currentCard.phonetic}</p>
-                
-                <div className="mt-4 p-2 rounded-full bg-blue-500/10 text-blue-400 animate-pulse">
-                  <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                    <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>
-                    <path d="M19.07 4.93a10 10 0 0 1 0 14.14M15.54 8.46a5 5 0 0 1 0 7.07"></path>
-                  </svg>
-                </div>
-              </div>
-            </div>
+            <ArrowLeft className="w-4 h-4" /> Exit
+          </button>
+          <span className="text-xs font-extrabold uppercase tracking-wider px-3 py-1 rounded-full bg-lapis-100 dark:bg-lapis-800 text-lapis-700 dark:text-lapis-200">
+            Word {cardIndex + 1} of {lesson.vocabulary.length}
+          </span>
         </div>
 
-          {/* Controls */}
-          <div className="mt-5 md:mt-8 flex justify-center">
-            <button
-              onClick={(e) => { e.stopPropagation(); handleNextCard(); }}
-              className="w-full md:w-auto bg-gradient-to-r from-blue-600 to-blue-700 hover:from-blue-700 hover:to-blue-800 text-white font-bold py-4 px-8 md:px-12 rounded-2xl md:rounded-full shadow-lg transition-transform active:scale-95 md:hover:scale-105"
-            >
-              {currentCardIndex < lesson.vocabulary.length - 1 ? 'Next Card →' : 'Start Quiz 🎯'}
-            </button>
+        <div
+          className="w-full h-2.5 rounded-full bg-parchment-200 dark:bg-lapis-800 mb-6 overflow-hidden"
+          role="progressbar"
+          aria-valuenow={pct}
+          aria-valuemin={0}
+          aria-valuemax={100}
+        >
+          <div
+            className="h-full rounded-full bg-gradient-to-r from-lapis-500 to-lapis-600 transition-all duration-300"
+            style={{ width: `${pct}%` }}
+          />
+        </div>
+
+        {/* Interactive Flip Card */}
+        <div
+          role="button"
+          tabIndex={0}
+          aria-pressed={flipped}
+          aria-label={flipped ? `English meaning: ${card.translation}. Press to flip back.` : `Chaldean word: ${card.word}. Press to reveal English meaning.`}
+          onClick={() => setFlipped((f) => !f)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              setFlipped((f) => !f);
+            }
+          }}
+          className="relative min-h-[340px] sm:min-h-[380px] w-full cursor-pointer perspective-1000"
+        >
+          <div
+            className={`w-full min-h-[340px] sm:min-h-[380px] transition-transform duration-500 preserve-3d relative ${
+              flipped ? 'rotate-y-180' : ''
+            }`}
+          >
+            {/* Front — Spoken First */}
+            <div className="absolute inset-0 backface-hidden rounded-3xl bg-white dark:bg-lapis-900 border-2 border-parchment-200 dark:border-lapis-700 hover:border-lapis-400 shadow-card p-6 sm:p-8 flex flex-col items-center justify-center text-center">
+              <span className="text-xs font-extrabold uppercase tracking-wider px-3 py-1 rounded-full bg-lapis-50 dark:bg-lapis-800 text-lapis-700 dark:text-gold-300 mb-4">
+                Spoken Chaldean (Sureth)
+              </span>
+
+              <h2 className="font-display text-4xl sm:text-5xl font-bold text-ink-900 dark:text-white break-words">
+                {card.word}
+              </h2>
+
+              <p className="text-lg sm:text-xl font-medium text-ink-500 dark:text-parchment-300 mt-2">
+                {formatSyllables(card.phonetic)}
+              </p>
+
+              {showScript && card.script && (
+                <p className="syriac-text text-3xl sm:text-4xl text-gold-700 dark:text-gold-300 mt-3" lang="syr">
+                  {card.script}
+                </p>
+              )}
+
+              <div className="mt-5" onClick={(e) => e.stopPropagation()}>
+                <AudioButton
+                  wordId={dictMatch?.id}
+                  wordText={card.word}
+                  phonetic={card.phonetic}
+                  showSlow
+                />
+              </div>
+
+              <p className="mt-auto pt-4 text-xs font-semibold text-ink-500 dark:text-parchment-300">
+                Tap card (or press Space) to see meaning
+              </p>
+            </div>
+
+            {/* Back — Meaning & Cultural Note */}
+            <div className="absolute inset-0 backface-hidden rotate-y-180 rounded-3xl bg-gradient-to-br from-lapis-50 to-white dark:from-lapis-800 dark:to-lapis-900 border-2 border-lapis-500 dark:border-gold-400/70 shadow-card p-6 sm:p-8 flex flex-col items-center justify-center text-center">
+              <span className="text-xs font-extrabold uppercase tracking-wider px-3 py-1 rounded-full bg-gold-100 dark:bg-gold-500/20 text-gold-700 dark:text-gold-300 mb-4">
+                English Meaning
+              </span>
+
+              <h3 className="font-display text-3xl sm:text-4xl font-bold text-lapis-700 dark:text-white">
+                {card.translation}
+              </h3>
+
+              <p className="text-base font-semibold text-ink-600 dark:text-parchment-200 mt-3">
+                {card.word} · <span className="italic">{formatSyllables(card.phonetic)}</span>
+              </p>
+
+              {(card.culturalNote || dictMatch?.culturalNote) && (
+                <div className="mt-5 rounded-2xl bg-white/80 dark:bg-lapis-950/70 border border-parchment-200 dark:border-lapis-700 p-3.5 text-xs sm:text-sm text-ink-700 dark:text-parchment-200 max-w-md leading-relaxed">
+                  <Lightbulb className="w-4 h-4 inline mr-1.5 text-gold-600 dark:text-gold-400 -mt-0.5" />
+                  {card.culturalNote || dictMatch?.culturalNote}
+                </div>
+              )}
+
+              <p className="mt-auto pt-4 text-xs font-semibold text-ink-500 dark:text-parchment-300">
+                Tap to flip back
+              </p>
+            </div>
           </div>
+        </div>
+
+        {/* Navigation Controls */}
+        <div className="mt-6 flex items-center justify-between gap-3">
+          <button
+            type="button"
+            disabled={cardIndex === 0}
+            onClick={handlePrevCard}
+            className="px-5 py-3.5 rounded-xl border border-parchment-300 dark:border-lapis-700 bg-white dark:bg-lapis-900 font-bold text-sm disabled:opacity-40"
+          >
+            Previous
+          </button>
+
+          <button
+            type="button"
+            onClick={handleNextCard}
+            className="flex-1 sm:flex-none inline-flex items-center justify-center gap-2 py-3.5 px-8 rounded-xl bg-lapis-600 hover:bg-lapis-700 text-white font-bold shadow-md transition-all active:scale-[0.99]"
+          >
+            <span>
+              {cardIndex < lesson.vocabulary.length - 1 ? 'Next Word' : 'Start Quiz'}
+            </span>
+            <ArrowRight className="w-4 h-4" />
+          </button>
         </div>
       </div>
     );
   }
 
-  // --- Quiz View ---
-  if (phase === 'quiz') {
-    const currentQuestion = lesson.content[currentQuestionIndex];
-    const progressPercentage = ((currentQuestionIndex + 1) / lesson.content.length) * 100;
-
-    const handleCheck = () => {
-      if (!selectedOption) return;
-      const correct = selectedOption.toLowerCase() === currentQuestion.correctAnswer.toLowerCase();
-      setIsCorrect(correct);
-      
-      // Track incorrect answers
-      if (!correct) {
-        addIncorrectAnswer({
-          lessonId: lesson.id,
-          questionId: currentQuestion.id,
-          timestamp: new Date().toISOString(),
-          question: currentQuestion.question,
-          userAnswer: selectedOption,
-          correctAnswer: currentQuestion.correctAnswer,
-        });
-      }
-    };
-
-    const handleNextQuestion = () => {
-      if (currentQuestionIndex < lesson.content.length - 1) {
-        setCurrentQuestionIndex(prev => prev + 1);
-        setSelectedOption(null);
-        setIsCorrect(null);
-      } else {
-        finishLesson();
-      }
-    };
-
-    const finishLesson = () => {
-      completeLesson(lesson.id);
-      addPoints(lesson.xpReward);
-      
-      // Track study time
-      const studyTime = Math.round((Date.now() - startTime) / 60000); // minutes
-      addStudyTime(studyTime);
-      
-      setPhase('completed');
-    };
+  // --- Phase 3: Interactive Quiz ---
+  if (phase === 'quiz' && currentQuestion) {
+    const pct = Math.round(((qIndex + 1) / questionQueue.length) * 100);
 
     return (
-      <div className="h-full flex items-center justify-center px-4">
-        <div className="max-w-2xl w-full">
-          {/* Progress Bar */}
-          <div className="w-full bg-gray-700/50 rounded-full h-3 mb-4 md:mb-6 shadow-inner">
-            <div 
-              className="bg-gradient-to-r from-green-500 to-green-600 h-3 rounded-full transition-all duration-500 shadow-sm" 
-              style={{ width: `${progressPercentage}%` }}
-            ></div>
-          </div>
+      <div className="max-w-2xl mx-auto px-4 py-6 sm:py-10 animate-fade-in">
+        <div className="flex items-center justify-between gap-3 mb-3">
+          <button
+            type="button"
+            onClick={() => navigate('/lessons')}
+            className="text-sm font-semibold text-ink-500 dark:text-parchment-300 hover:text-lapis-600 inline-flex items-center gap-1"
+          >
+            <ArrowLeft className="w-4 h-4" /> Exit
+          </button>
+          <span
+            className={`text-xs font-extrabold uppercase tracking-wider px-3 py-1 rounded-full ${
+              isRetryRound
+                ? 'bg-flame-100 text-flame-600 dark:bg-flame-500/20 dark:text-flame-400'
+                : 'bg-tigris-100 text-tigris-700 dark:bg-tigris-600/20 dark:text-tigris-400'
+            }`}
+          >
+            {isRetryRound
+              ? `Mastery Retry ${qIndex + 1} of ${questionQueue.length}`
+              : `Question ${qIndex + 1} of ${questionQueue.length}`}
+          </span>
+        </div>
 
-          <div className="bg-gradient-to-br from-gray-800 to-gray-800/80 p-5 md:p-8 rounded-3xl md:rounded-xl border-2 border-gray-700 shadow-xl flex flex-col">
-          <div className="flex justify-between items-center mb-4 md:mb-6">
-            <h3 className="text-sm md:text-lg font-medium text-gray-300">Question {currentQuestionIndex + 1} of {lesson.content.length}</h3>
-            <span className="bg-green-900/50 text-green-200 px-3 py-1.5 rounded-full text-xs font-medium border border-green-700/50">Quiz</span>
-          </div>
-          
-          <div>
-            <h2 className="text-lg md:text-2xl font-bold mb-5 md:mb-8 leading-snug">{currentQuestion.question}</h2>
-            
-            {currentQuestion.type === 'multiple-choice' && currentQuestion.options && (
-              <div className="grid gap-3">
-                {currentQuestion.options.map((option) => (
+        <div
+          className="w-full h-2.5 rounded-full bg-parchment-200 dark:bg-lapis-800 mb-6 overflow-hidden"
+          role="progressbar"
+          aria-valuenow={pct}
+          aria-valuemin={0}
+          aria-valuemax={100}
+        >
+          <div
+            className={`h-full rounded-full transition-all duration-300 ${
+              isRetryRound
+                ? 'bg-gradient-to-r from-flame-400 to-flame-500'
+                : 'bg-gradient-to-r from-tigris-500 to-tigris-600'
+            }`}
+            style={{ width: `${pct}%` }}
+          />
+        </div>
+
+        <div className="rounded-3xl bg-white dark:bg-lapis-900 border border-parchment-200 dark:border-lapis-800 p-6 sm:p-8 shadow-card">
+          {isRetryRound && (
+            <p className="text-xs font-bold text-flame-600 dark:text-flame-400 mb-2">
+              Let&apos;s reinforce this one before finishing!
+            </p>
+          )}
+
+          <h2 className="font-display text-xl sm:text-2xl font-bold mb-6 leading-snug">
+            {currentQuestion.question}
+          </h2>
+
+          {/* Multiple Choice */}
+          {currentQuestion.type === 'multiple-choice' && currentQuestion.options && (
+            <div className="grid gap-3" role="radiogroup" aria-label="Answer choices">
+              {currentQuestion.options.map((option, idx) => {
+                const isSelected = selectedOption === option;
+                const isAnswer =
+                  option.toLowerCase() === currentQuestion.correctAnswer.toLowerCase();
+
+                let cardStyle =
+                  'border-parchment-200 dark:border-lapis-700 bg-parchment-50/50 dark:bg-lapis-950/60 hover:border-lapis-400';
+                if (feedback) {
+                  if (isAnswer) {
+                    cardStyle =
+                      'border-tigris-500 bg-tigris-50 dark:bg-tigris-600/20 text-tigris-700 dark:text-tigris-100';
+                  } else if (isSelected && !feedback.correct) {
+                    cardStyle =
+                      'border-red-500 bg-red-50 dark:bg-red-950/50 text-red-700 dark:text-red-200';
+                  }
+                } else if (isSelected) {
+                  cardStyle =
+                    'border-lapis-600 dark:border-gold-400 bg-lapis-50 dark:bg-lapis-800 shadow-sm';
+                }
+
+                return (
                   <button
                     key={option}
-                    onClick={() => !isCorrect && setSelectedOption(option)}
-                    disabled={isCorrect !== null}
-                    className={`
-                      p-4 md:p-5 rounded-2xl md:rounded-xl border-2 text-left transition-all font-medium active:scale-95
-                      ${selectedOption === option 
-                        ? isCorrect === null 
-                          ? 'border-blue-500 bg-blue-500/20 shadow-lg shadow-blue-500/20' 
-                          : isCorrect 
-                            ? 'border-green-500 bg-green-500/20 shadow-lg shadow-green-500/20'
-                            : 'border-red-500 bg-red-500/20 shadow-lg shadow-red-500/20'
-                        : 'border-gray-600 md:hover:border-gray-500 bg-gray-700/50 md:hover:bg-gray-700'
-                      }
-                      ${isCorrect !== null && option === currentQuestion.correctAnswer ? 'border-green-500 bg-green-500/20' : ''}
-                    `}
+                    type="button"
+                    role="radio"
+                    aria-checked={isSelected}
+                    disabled={Boolean(feedback)}
+                    onClick={() => setSelectedOption(option)}
+                    className={`w-full p-4 rounded-2xl border-2 text-left font-semibold transition-all flex items-center gap-3 ${cardStyle}`}
                   >
-                    {option}
+                    <span className="w-7 h-7 rounded-lg bg-white dark:bg-lapis-900 border border-parchment-300 dark:border-lapis-700 text-xs font-bold flex items-center justify-center shrink-0">
+                      {idx + 1}
+                    </span>
+                    <span className="text-base">{option}</span>
                   </button>
-                ))}
-              </div>
-            )}
+                );
+              })}
+            </div>
+          )}
 
-            {currentQuestion.type === 'translation' && (
-              <div>
+          {/* Translation: Type Phonetics OR Tap Word Bank */}
+          {currentQuestion.type === 'translation' && (
+            <div className="space-y-4">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-ink-500 dark:text-parchment-300">
+                  {useWordBank
+                    ? 'Tap the matching Chaldean word:'
+                    : 'Type phonetically (close Sureth spellings accepted!):'}
+                </span>
+                <button
+                  type="button"
+                  disabled={Boolean(feedback)}
+                  onClick={() => {
+                    setUseWordBank((w) => !w);
+                    setSelectedOption('');
+                  }}
+                  className="text-xs font-bold text-lapis-600 dark:text-gold-400 hover:underline disabled:opacity-50"
+                >
+                  {useWordBank ? 'Switch to typing' : 'Use word tiles instead'}
+                </button>
+              </div>
+
+              {useWordBank ? (
+                <div className="flex flex-wrap gap-2.5">
+                  {wordBankChoices.map((choice) => (
+                    <button
+                      key={choice}
+                      type="button"
+                      disabled={Boolean(feedback)}
+                      onClick={() => setSelectedOption(choice)}
+                      className={`px-4 py-3 rounded-xl border-2 font-bold text-base transition-all ${
+                        selectedOption === choice
+                          ? 'border-lapis-600 dark:border-gold-400 bg-lapis-50 dark:bg-lapis-800 text-lapis-700 dark:text-white'
+                          : 'border-parchment-200 dark:border-lapis-700 bg-parchment-50 dark:bg-lapis-950 hover:border-lapis-400'
+                      }`}
+                    >
+                      {choice}
+                    </button>
+                  ))}
+                </div>
+              ) : (
                 <input
                   type="text"
-                  value={selectedOption || ''}
-                  onChange={(e) => !isCorrect && setSelectedOption(e.target.value)}
-                  disabled={isCorrect !== null}
-                  placeholder="Type your answer..."
-                  className="w-full p-4 md:p-5 rounded-2xl md:rounded-xl bg-gray-700/50 border-2 border-gray-600 text-white text-lg focus:border-blue-500 focus:bg-gray-700 outline-none transition-all"
+                  autoFocus
+                  value={selectedOption}
+                  disabled={Boolean(feedback)}
+                  onChange={(e) => setSelectedOption(e.target.value)}
+                  placeholder="Type your answer in Chaldean..."
+                  aria-label="Type your Chaldean translation"
+                  className="w-full p-4 rounded-2xl border-2 border-parchment-300 dark:border-lapis-700 bg-parchment-50 dark:bg-lapis-950 text-ink-900 dark:text-white text-lg font-medium focus:border-lapis-500 outline-none"
                 />
-              </div>
-            )}
-          </div>
+              )}
+            </div>
+          )}
 
-          <div className="mt-5 md:mt-8 pt-5 md:pt-6 border-t border-gray-700">
-            {isCorrect === null ? (
+          {/* Feedback & Action Area */}
+          <div className="mt-6 pt-6 border-t border-parchment-200 dark:border-lapis-800" aria-live="polite">
+            {!feedback ? (
               <button
+                type="button"
+                disabled={!selectedOption.trim()}
                 onClick={handleCheck}
-                disabled={!selectedOption}
-                className="w-full bg-gradient-to-r from-blue-600 to-blue-700 hover:from-blue-700 hover:to-blue-800 disabled:opacity-50 disabled:cursor-not-allowed text-white font-bold py-4 px-6 rounded-2xl md:rounded-xl transition-all active:scale-95 shadow-lg"
+                className="w-full py-4 px-6 rounded-2xl bg-lapis-600 hover:bg-lapis-700 disabled:opacity-45 disabled:cursor-not-allowed text-white font-bold text-base shadow-md transition-all"
               >
                 Check Answer
               </button>
             ) : (
-              <div className={`flex flex-col gap-3 ${isCorrect ? 'text-green-400' : 'text-red-400'}`}>
-                <div className={`p-4 rounded-2xl md:rounded-xl ${isCorrect ? 'bg-green-500/10 border-2 border-green-500/30' : 'bg-red-500/10 border-2 border-red-500/30'}`}>
-                  <span className="font-bold text-base md:text-lg block">
-                    {isCorrect ? '✓ Correct! Amazing!' : `✗ ${currentQuestion.correctAnswer}`}
-                  </span>
-                  {!isCorrect && <span className="text-sm text-gray-400 block mt-1">Keep practicing!</span>}
-                </div>
-                <button
-                  onClick={handleNextQuestion}
-                  className={`
-                    font-bold py-4 px-8 rounded-2xl md:rounded-xl text-white transition-all active:scale-95 shadow-lg
-                    ${isCorrect ? 'bg-gradient-to-r from-green-600 to-green-700 hover:from-green-700 hover:to-green-800' : 'bg-gradient-to-r from-orange-600 to-orange-700 hover:from-orange-700 hover:to-orange-800'}
-                  `}
+              <div className="space-y-4">
+                <div
+                  className={`rounded-2xl p-4 border-2 flex items-start gap-3 ${
+                    feedback.correct
+                      ? 'bg-tigris-50 dark:bg-tigris-600/20 border-tigris-500/50 text-tigris-700 dark:text-tigris-100'
+                      : 'bg-red-50 dark:bg-red-950/60 border-red-400/60 text-red-700 dark:text-red-200'
+                  }`}
                 >
-                  {currentQuestionIndex < lesson.content.length - 1 ? 'Continue →' : 'Finish Lesson 🎉'}
+                  {feedback.correct ? (
+                    <CheckCircle2 className="w-6 h-6 shrink-0 mt-0.5" />
+                  ) : (
+                    <XCircle className="w-6 h-6 shrink-0 mt-0.5" />
+                  )}
+                  <div>
+                    <p className="font-bold text-base">
+                      {feedback.correct
+                        ? 'Spay raba! Correct!'
+                        : `Correct answer: ${feedback.expected}`}
+                    </p>
+                    {feedback.note && <p className="text-sm mt-0.5 opacity-90">{feedback.note}</p>}
+                    {!feedback.correct && (
+                      <p className="text-xs mt-1 opacity-80">
+                        We&apos;ll bring this question back at the end of the quiz so it sticks.
+                      </p>
+                    )}
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={handleContinue}
+                  className={`w-full py-4 px-6 rounded-2xl font-bold text-white shadow-md transition-all ${
+                    feedback.correct
+                      ? 'bg-tigris-600 hover:bg-tigris-700'
+                      : 'bg-flame-500 hover:bg-flame-600'
+                  }`}
+                >
+                  {qIndex < questionQueue.length - 1
+                    ? 'Continue →'
+                    : !isRetryRound && missedIds.length > 0
+                      ? 'Review Missed Questions →'
+                      : 'Finish Lesson 🎉'}
                 </button>
               </div>
             )}
           </div>
         </div>
-        </div>
       </div>
     );
   }
 
-  // --- Completed View ---
+  // --- Phase 4: Celebration ---
   return (
-    <div className="h-full flex items-center justify-center px-4">
-      <div className="max-w-md w-full text-center animate-fade-in bg-gradient-to-br from-gray-800 to-gray-800/50 rounded-3xl md:rounded-2xl p-8 md:p-10 border-2 border-green-500/30 shadow-2xl">
-        <div className="mb-6 md:mb-8 text-6xl md:text-7xl">🎉</div>
-        <h2 className="text-2xl md:text-3xl font-bold mb-3 md:mb-4">Lesson Complete!</h2>
-        <p className="text-base md:text-lg text-gray-300 mb-6 md:mb-8">
-          You earned <span className="text-yellow-400 font-bold text-xl md:text-2xl">+{lesson.xpReward} XP</span>
+    <div className="max-w-lg mx-auto px-4 py-10 sm:py-16 animate-fade-in">
+      <div className="rounded-3xl bg-white dark:bg-lapis-900 border-2 border-gold-300 dark:border-gold-500/40 p-8 shadow-card text-center">
+        <div className="w-20 h-20 rounded-full bg-gold-100 dark:bg-gold-500/20 mx-auto mb-5 flex items-center justify-center">
+          <Sparkles className="w-10 h-10 text-gold-600 dark:text-gold-400" />
+        </div>
+
+        <h1 className="font-display text-3xl font-bold mb-2">Basima! Lesson Complete!</h1>
+        <p className="text-ink-600 dark:text-parchment-200 mb-6">
+          You completed <strong>{lesson.title}</strong> and added {lesson.vocabulary.length} words to your review deck.
         </p>
+
+        <div className="grid grid-cols-3 gap-3 mb-7">
+          <div className="rounded-2xl bg-gold-50 dark:bg-gold-500/15 p-3.5 border border-gold-200 dark:border-gold-500/30">
+            <p className="text-xs font-bold uppercase text-gold-700 dark:text-gold-300">XP</p>
+            <p className="text-xl font-extrabold text-gold-700 dark:text-gold-300 mt-0.5">
+              +{lesson.xpReward}
+            </p>
+          </div>
+          <div className="rounded-2xl bg-tigris-50 dark:bg-tigris-600/20 p-3.5 border border-tigris-500/30">
+            <p className="text-xs font-bold uppercase text-tigris-700 dark:text-tigris-400">Accuracy</p>
+            <p className="text-xl font-extrabold text-tigris-700 dark:text-tigris-400 mt-0.5">
+              {finalScore}%
+            </p>
+          </div>
+          <div className="rounded-2xl bg-flame-50 dark:bg-flame-500/15 p-3.5 border border-flame-400/30">
+            <p className="text-xs font-bold uppercase text-flame-600 dark:text-flame-400">Streak</p>
+            <p className="text-xl font-extrabold text-flame-600 dark:text-flame-400 mt-0.5">
+              {currentStreak}d 🔥
+            </p>
+          </div>
+        </div>
+
+        {!user && (
+          <div className="mb-6 rounded-2xl bg-lapis-50 dark:bg-lapis-800/70 border border-lapis-200 dark:border-lapis-700 p-4 text-left flex items-center justify-between gap-3">
+            <div className="flex items-start gap-2.5">
+              <Cloud className="w-5 h-5 text-lapis-600 dark:text-gold-400 shrink-0 mt-0.5" />
+              <p className="text-xs sm:text-sm text-ink-700 dark:text-parchment-200">
+                <strong>Don&apos;t lose your streak!</strong> Sign in free to save this lesson to your cloud account.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => openAuthModal('Create a free account to keep your lesson progress synced forever.')}
+              className="shrink-0 px-3 py-2 rounded-xl bg-lapis-600 text-white text-xs font-bold"
+            >
+              Save
+            </button>
+          </div>
+        )}
+
         <div className="space-y-3">
+          {nextLessonId ? (
+            <button
+              type="button"
+              onClick={() => navigate(`/lessons/${nextLessonId}`)}
+              className="w-full py-4 px-6 rounded-2xl bg-lapis-600 hover:bg-lapis-700 text-white font-bold shadow-md inline-flex items-center justify-center gap-2"
+            >
+              <span>Next Lesson</span>
+              <ArrowRight className="w-5 h-5" />
+            </button>
+          ) : null}
+
           <button
+            type="button"
             onClick={() => navigate('/lessons')}
-            className="w-full bg-gradient-to-r from-blue-600 to-blue-700 hover:from-blue-700 hover:to-blue-800 text-white font-bold py-4 px-8 rounded-2xl md:rounded-xl transition-all active:scale-95 shadow-lg"
+            className="w-full py-3.5 px-6 rounded-2xl bg-parchment-100 dark:bg-lapis-800 hover:bg-parchment-200 dark:hover:bg-lapis-700 font-bold"
           >
-            Continue Learning →
+            Back to Guided Path
           </button>
+
           <button
-            onClick={() => window.location.reload()}
-            className="w-full bg-gray-700 hover:bg-gray-600 text-white font-bold py-4 px-8 rounded-2xl md:rounded-xl transition-all active:scale-95"
+            type="button"
+            onClick={() => {
+              setPhase('learning');
+              setCardIndex(0);
+              setFlipped(false);
+              setQuestionQueue([...lesson.content]);
+              setQIndex(0);
+              setSelectedOption('');
+              setFeedback(null);
+              setFirstPassCorrect(0);
+              setIsRetryRound(false);
+              setMissedIds([]);
+            }}
+            className="w-full py-3 px-6 rounded-2xl text-sm font-semibold text-ink-500 dark:text-parchment-300 hover:text-ink-900 dark:hover:text-white inline-flex items-center justify-center gap-1.5"
           >
-            ↻ Practice Again
+            <RotateCcw className="w-4 h-4" /> Practice Lesson Again
           </button>
         </div>
       </div>
