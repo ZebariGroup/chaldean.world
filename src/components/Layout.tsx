@@ -20,11 +20,13 @@ import {
   CloudOff,
   Loader2,
   LogIn,
+  Share2,
 } from 'lucide-react';
 import { useProgress } from '../context/ProgressContext';
 import { useTheme } from '../context/ThemeContext';
 import { useAuth } from '../context/AuthContext';
 import AuthModal from './AuthModal';
+import SocialShareModal from './SocialShareModal';
 import OfflineIndicator from './OfflineIndicator';
 import PWAInstallPrompt from './PWAInstallPrompt';
 import UpdateNotification from './UpdateNotification';
@@ -35,6 +37,7 @@ export default function Layout() {
   const { user, profile, openAuthModal } = useAuth();
   const location = useLocation();
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [showShareModal, setShowShareModal] = useState(false);
   const [dismissedGuestBanner, setDismissedGuestBanner] = useState(() => {
     try {
       return sessionStorage.getItem('chaldean-guest-banner-dismissed') === '1';
@@ -155,6 +158,17 @@ export default function Layout() {
                 ܣܘܪܝܬ
               </span>
               <span className="hidden xl:inline">{showScript ? 'On' : 'Off'}</span>
+            </button>
+
+            {/* Share with Family Button */}
+            <button
+              type="button"
+              onClick={() => setShowShareModal(true)}
+              aria-label="Share Chaldean World with family"
+              title="Share Chaldean World with family"
+              className="p-2 rounded-full text-ink-600 dark:text-parchment-200 hover:bg-parchment-100 dark:hover:bg-lapis-900 transition-colors shrink-0"
+            >
+              <Share2 className="w-5 h-5 text-lapis-600 dark:text-gold-400" />
             </button>
 
             {/* Theme Toggle */}
@@ -392,6 +406,11 @@ export default function Layout() {
       </nav>
 
       <AuthModal />
+      <SocialShareModal
+        isOpen={showShareModal}
+        onClose={() => setShowShareModal(false)}
+        title="Share Chaldean World"
+      />
       <PWAInstallPrompt />
     </div>
   );

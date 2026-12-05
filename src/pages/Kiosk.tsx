@@ -14,7 +14,6 @@ import {
   Volume2,
   GraduationCap,
   Share2,
-  Check,
   ThumbsUp,
   Flag,
   MapPin,
@@ -41,6 +40,8 @@ import {
 } from '../services/kioskStorage';
 import { isSupabaseConfigured } from '../services/supabase';
 import { useTheme } from '../context/ThemeContext';
+
+import SocialShareModal from '../components/SocialShareModal';
 
 type KioskView = 'record' | 'verify' | 'dialects';
 
@@ -145,8 +146,8 @@ export default function Kiosk() {
     villagesCount: 0,
   });
 
-  // Share Feedback State
-  const [copiedShare, setCopiedShare] = useState(false);
+  // Share Dialog State
+  const [showShareModal, setShowShareModal] = useState(false);
 
   // Recorder State
   const [isRecording, setIsRecording] = useState(false);
@@ -448,24 +449,6 @@ export default function Kiosk() {
     await saveSpeakerProfile(profile);
     setSpeaker(profile);
     setShowPassport(false);
-  };
-
-  const handleShare = async () => {
-    const text = `Help preserve our Chaldean language! Record 10 everyday phrases in your village dialect on Chaldean World — takes just 2 minutes on your phone:`;
-    const url = 'https://chaldeanworld.com';
-
-    if (navigator.share) {
-      try {
-        await navigator.share({ title: 'Chaldean World — Voice Preservation Project', text, url });
-        return;
-      } catch {
-        // share cancelled
-      }
-    }
-
-    navigator.clipboard.writeText(`${text} ${url}`);
-    setCopiedShare(true);
-    window.setTimeout(() => setCopiedShare(false), 3000);
   };
 
   const handleVote = async (recordingId: string, voteType: 'up' | 'flag', suggestedText?: string) => {
@@ -802,15 +785,47 @@ export default function Kiosk() {
           </div>
 
           <div className="space-y-3 pt-2">
-            {/* Share with Family WhatsApp / SMS Button */}
-            <button
-              type="button"
-              onClick={handleShare}
-              className="w-full py-4 px-6 rounded-2xl bg-tigris-600 hover:bg-tigris-700 text-white font-bold text-base shadow-md inline-flex items-center justify-center gap-2 active:scale-95 transition-all"
-            >
-              {copiedShare ? <Check className="w-5 h-5" /> : <Share2 className="w-5 h-5" />}
-              <span>{copiedShare ? 'Copied WhatsApp Link!' : 'Share with Family & Relatives'}</span>
-            </button>
+            {/* Quick 1-Tap Social Share Grid */}
+            <div className="grid grid-cols-3 gap-2">
+              <a
+                href={`https://api.whatsapp.com/send?text=${encodeURIComponent(
+                  `Help preserve our Chaldean language! I just recorded 10 phrases in our ${speaker.dialect} dialect on Chaldean World. Record your family's voice here: https://chaldeanworld.com`
+                )}`}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="py-3 px-2 rounded-2xl bg-[#25D366] hover:bg-[#20ba5a] text-white font-bold text-xs flex flex-col items-center justify-center gap-1 shadow-sm active:scale-95 transition-transform"
+              >
+                <svg className="w-5 h-5 fill-current" viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="M12.04 2c-5.46 0-9.91 4.45-9.91 9.91 0 1.75.46 3.45 1.32 4.95L2.05 22l5.25-1.38c1.45.79 3.08 1.21 4.74 1.21 5.46 0 9.91-4.45 9.91-9.91 0-2.65-1.03-5.14-2.9-7.01A9.82 9.82 0 0 0 12.04 2m.01 1.67c2.2 0 4.26.86 5.82 2.42a8.23 8.23 0 0 1 2.41 5.83c0 4.54-3.7 8.24-8.24 8.24-1.48 0-2.93-.4-4.2-1.15l-.3-.18-3.12.82.83-3.04-.2-.31a8.2 8.2 0 0 1-1.26-4.38c0-4.54 3.7-8.24 8.24-8.24m4.52 11.66c-.25-.13-1.47-.72-1.7-.81-.23-.08-.39-.13-.56.13-.17.25-.64.81-.79.97-.14.17-.29.19-.54.06-.25-.13-1.06-.39-2.02-1.24a7.51 7.51 0 0 1-1.4-1.74c-.15-.25-.02-.39.11-.51.11-.11.25-.29.37-.44.13-.14.17-.25.25-.42.08-.17.04-.31-.02-.44-.06-.13-.56-1.35-.77-1.85-.2-.49-.41-.42-.56-.43h-.48c-.17 0-.44.06-.67.31-.23.25-.88.86-.88 2.1s.9 2.44 1.02 2.6c.13.17 1.77 2.7 4.29 3.79.6.26 1.07.41 1.43.53.6.19 1.15.16 1.58.1.48-.07 1.47-.6 1.68-1.18.21-.58.21-1.07.15-1.18-.06-.11-.23-.17-.48-.3" />
+                </svg>
+                <span>WhatsApp</span>
+              </a>
+
+              <a
+                href={`https://www.facebook.com/sharer/sharer.php?u=${encodeURIComponent(
+                  'https://chaldeanworld.com'
+                )}&quote=${encodeURIComponent(
+                  `Help preserve our Chaldean language! Record 10 everyday phrases in your village dialect on Chaldean World.`
+                )}`}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="py-3 px-2 rounded-2xl bg-[#1877F2] hover:bg-[#166fe5] text-white font-bold text-xs flex flex-col items-center justify-center gap-1 shadow-sm active:scale-95 transition-transform"
+              >
+                <svg className="w-5 h-5 fill-current" viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="M24 12.073c0-6.627-5.373-12-12-12s-12 5.373-12 12c0 5.99 4.388 10.954 10.125 11.854v-8.385H7.078v-3.47h3.047V9.43c0-3.007 1.792-4.669 4.533-4.669 1.312 0 2.686.235 2.686.235v2.953H15.83c-1.491 0-1.956.925-1.956 1.874v2.25h3.328l-.532 3.47h-2.796v8.385C19.612 23.027 24 18.062 24 12.073z" />
+                </svg>
+                <span>Facebook</span>
+              </a>
+
+              <button
+                type="button"
+                onClick={() => setShowShareModal(true)}
+                className="py-3 px-2 rounded-2xl bg-lapis-600 hover:bg-lapis-700 text-white font-bold text-xs flex flex-col items-center justify-center gap-1 shadow-sm active:scale-95 transition-transform"
+              >
+                <Share2 className="w-5 h-5" />
+                <span>All Options</span>
+              </button>
+            </div>
 
             {/* Next 10-Card Pack */}
             <button
@@ -936,6 +951,16 @@ export default function Kiosk() {
               Atlas
             </button>
           </div>
+
+          <button
+            type="button"
+            onClick={() => setShowShareModal(true)}
+            aria-label="Share Chaldean World with family"
+            title="Share Chaldean World with family"
+            className="p-1.5 rounded-full hover:bg-parchment-100 dark:hover:bg-lapis-900 text-ink-600 dark:text-parchment-200 shrink-0"
+          >
+            <Share2 className="w-4 h-4 text-lapis-600 dark:text-gold-400" />
+          </button>
 
           <button
             type="button"
@@ -1339,6 +1364,13 @@ export default function Kiosk() {
           </footer>
         </>
       )}
+
+      {/* Social & Direct Sharing Dialog */}
+      <SocialShareModal
+        isOpen={showShareModal}
+        onClose={() => setShowShareModal(false)}
+        title="Preserve Our Chaldean Language"
+      />
     </div>
   );
 }
