@@ -17,6 +17,7 @@ import {
   ThumbsUp,
   Flag,
   MapPin,
+  HelpCircle,
 } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import {
@@ -42,6 +43,7 @@ import { isSupabaseConfigured } from '../services/supabase';
 import { useTheme } from '../context/ThemeContext';
 
 import SocialShareModal from '../components/SocialShareModal';
+import PreservationSplashModal from '../components/PreservationSplashModal';
 
 type KioskView = 'record' | 'verify' | 'dialects';
 
@@ -108,10 +110,28 @@ export default function Kiosk() {
   );
   const [showPassport, setShowPassport] = useState<boolean>(() => !loadSavedSpeakerProfile());
 
+  // Project Goals Splash Screen State
+  const [showGoalsSplash, setShowGoalsSplash] = useState<boolean>(() => {
+    try {
+      return !localStorage.getItem('chaldean-preservation-splash-seen');
+    } catch {
+      return true;
+    }
+  });
+
+  const handleDismissGoals = () => {
+    setShowGoalsSplash(false);
+    try {
+      localStorage.setItem('chaldean-preservation-splash-seen', 'true');
+    } catch {
+      // ignore
+    }
+  };
+
   // Passport Form Draft State
-  const [draftName, setDraftName] = useState(speaker?.speakerName || 'Baba');
+  const [draftName, setDraftName] = useState(speaker?.speakerName || 'Man');
   const [isAnonymous, setIsAnonymous] = useState(speaker?.speakerName.startsWith('Anonymous') || false);
-  const [draftRole, setDraftRole] = useState(speaker?.roleLabel || 'Parent');
+  const [draftRole, setDraftRole] = useState(speaker?.roleLabel || 'Man');
   const [draftDialect, setDraftDialect] = useState(speaker?.dialect || 'Tel Keppe');
   const [draftAge, setDraftAge] = useState<SpeakerLocalizationProfile['ageGroup']>(
     speaker?.ageGroup || '50_69'
@@ -429,7 +449,7 @@ export default function Kiosk() {
     e.preventDefault();
     const finalName = isAnonymous
       ? `Anonymous (${draftDialect})`
-      : draftName.trim() || 'Baba';
+      : draftName.trim() || 'Man';
 
     const profile: SpeakerLocalizationProfile = {
       speakerKey: slugKey(finalName),
@@ -506,14 +526,25 @@ export default function Kiosk() {
               Chaldean World
             </span>
           </div>
-          <button
-            type="button"
-            onClick={toggleTheme}
-            aria-label="Toggle theme"
-            className="p-2.5 rounded-full bg-white dark:bg-lapis-900 border border-parchment-200 dark:border-lapis-800"
-          >
-            {resolvedTheme === 'dark' ? <Sun className="w-4 h-4 text-gold-400" /> : <Moon className="w-4 h-4 text-lapis-600" />}
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setShowGoalsSplash(true)}
+              aria-label="Learn about project goals"
+              title="Learn about project goals"
+              className="p-2 rounded-full bg-white dark:bg-lapis-900 border border-parchment-200 dark:border-lapis-800 text-ink-600 dark:text-parchment-200 hover:text-lapis-600"
+            >
+              <HelpCircle className="w-4 h-4 text-gold-600 dark:text-gold-400" />
+            </button>
+            <button
+              type="button"
+              onClick={toggleTheme}
+              aria-label="Toggle theme"
+              className="p-2 rounded-full bg-white dark:bg-lapis-900 border border-parchment-200 dark:border-lapis-800"
+            >
+              {resolvedTheme === 'dark' ? <Sun className="w-4 h-4 text-gold-400" /> : <Moon className="w-4 h-4 text-lapis-600" />}
+            </button>
+          </div>
         </header>
 
         <main className="max-w-lg w-full mx-auto my-auto py-4">
@@ -533,12 +564,11 @@ export default function Kiosk() {
               </p>
             </div>
 
-            {/* Quick Speaker Selector */}
-            <div className="grid grid-cols-3 gap-2">
+            {/* Quick Speaker Selector: Man / Woman */}
+            <div className="grid grid-cols-2 gap-3">
               {[
-                { label: 'Baba', name: 'Baba', role: 'Father (Baba)' },
-                { label: 'Yima', name: 'Yima', role: 'Mother (Yima)' },
-                { label: 'Me', name: 'Contributor', role: 'Speaker' },
+                { label: 'Man', name: 'Man', role: 'Man', emoji: '👨' },
+                { label: 'Woman', name: 'Woman', role: 'Woman', emoji: '👩' },
               ].map((opt) => (
                 <button
                   key={opt.label}
@@ -548,13 +578,16 @@ export default function Kiosk() {
                     setDraftName(opt.name);
                     setDraftRole(opt.role);
                   }}
-                  className={`py-3 px-2 rounded-2xl border-2 font-bold text-sm text-center transition-all ${
+                  className={`py-3.5 px-3 rounded-2xl border-2 font-bold text-base text-center transition-all flex items-center justify-center gap-2 ${
                     !isAnonymous && draftName === opt.name
-                      ? 'border-lapis-600 dark:border-gold-400 bg-lapis-50 dark:bg-lapis-800'
-                      : 'border-parchment-200 dark:border-lapis-800 bg-parchment-50 dark:bg-lapis-950'
+                      ? 'border-lapis-600 dark:border-gold-400 bg-lapis-50 dark:bg-lapis-800 text-lapis-700 dark:text-white shadow-sm'
+                      : 'border-parchment-200 dark:border-lapis-800 bg-parchment-50 dark:bg-lapis-950 text-ink-700 dark:text-parchment-200'
                   }`}
                 >
-                  {opt.label}
+                  <span className="text-xl" aria-hidden="true">
+                    {opt.emoji}
+                  </span>
+                  <span>{opt.label}</span>
                 </button>
               ))}
             </div>
@@ -581,32 +614,31 @@ export default function Kiosk() {
                 disabled={isAnonymous}
                 value={isAnonymous ? `Anonymous (${draftDialect})` : draftName}
                 onChange={(e) => setDraftName(e.target.value)}
-                placeholder="e.g., Baba, Yima, Yousif..."
+                placeholder="e.g., Yousif, Maryam, or leave as Man/Woman..."
                 className="w-full px-4 py-3 rounded-2xl border border-parchment-300 dark:border-lapis-700 bg-parchment-50 dark:bg-lapis-950 text-base font-semibold outline-none focus:border-lapis-500 disabled:opacity-50 select-text"
               />
             </div>
 
-            {/* Village / Dialect */}
-            <div className="space-y-1.5">
-              <label className="text-xs font-bold uppercase tracking-wider text-ink-500 dark:text-parchment-300 block">
+            {/* Village / Dialect Dropdown */}
+            <div>
+              <label
+                htmlFor="passport-dialect-select"
+                className="text-xs font-bold uppercase tracking-wider text-ink-500 dark:text-parchment-300 block mb-1.5"
+              >
                 Village / Dialect of Origin
               </label>
-              <div className="flex flex-wrap gap-1.5 max-h-36 overflow-y-auto p-1">
+              <select
+                id="passport-dialect-select"
+                value={draftDialect}
+                onChange={(e) => setDraftDialect(e.target.value)}
+                className="w-full px-4 py-3.5 rounded-2xl border-2 border-parchment-300 dark:border-lapis-700 bg-parchment-50 dark:bg-lapis-950 text-base font-bold text-ink-900 dark:text-white outline-none focus:border-lapis-500 cursor-pointer"
+              >
                 {VILLAGES.map((v) => (
-                  <button
-                    key={v}
-                    type="button"
-                    onClick={() => setDraftDialect(v)}
-                    className={`px-3 py-2 rounded-xl text-xs sm:text-sm font-bold border-2 transition-all ${
-                      draftDialect === v
-                        ? 'border-lapis-600 bg-lapis-600 text-white'
-                        : 'border-parchment-200 dark:border-lapis-800 bg-parchment-50 dark:bg-lapis-950 text-ink-700 dark:text-parchment-200'
-                    }`}
-                  >
+                  <option key={v} value={v}>
                     {v}
-                  </button>
+                  </option>
                 ))}
-              </div>
+              </select>
             </div>
 
             {/* Age & Fluency */}
@@ -710,6 +742,16 @@ export default function Kiosk() {
             </button>
           </form>
         </main>
+
+        {/* Project Goals Splash Modal */}
+        <PreservationSplashModal
+          isOpen={showGoalsSplash}
+          onClose={handleDismissGoals}
+          onStartRecording={() => {
+            handleDismissGoals();
+            if (!speaker) setShowPassport(true);
+          }}
+        />
       </div>
     );
   }
@@ -951,6 +993,16 @@ export default function Kiosk() {
               Atlas
             </button>
           </div>
+
+          <button
+            type="button"
+            onClick={() => setShowGoalsSplash(true)}
+            aria-label="Learn about project goals"
+            title="Learn about project goals"
+            className="p-1.5 rounded-full hover:bg-parchment-100 dark:hover:bg-lapis-900 text-ink-600 dark:text-parchment-200 shrink-0"
+          >
+            <HelpCircle className="w-4 h-4 text-gold-600 dark:text-gold-400" />
+          </button>
 
           <button
             type="button"
@@ -1364,6 +1416,16 @@ export default function Kiosk() {
           </footer>
         </>
       )}
+
+      {/* Project Mission & Goals Splash Modal */}
+      <PreservationSplashModal
+        isOpen={showGoalsSplash}
+        onClose={handleDismissGoals}
+        onStartRecording={() => {
+          handleDismissGoals();
+          if (!speaker) setShowPassport(true);
+        }}
+      />
 
       {/* Social & Direct Sharing Dialog */}
       <SocialShareModal
