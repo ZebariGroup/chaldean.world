@@ -10,20 +10,24 @@ export interface SpeakerLocalizationProfile {
   loanwordStyle: 'pure_village' | 'natural_mix' | 'diaspora_mix';
   prefersScript: boolean;
   pronunciationNotes: string;
+  ageGroup: 'under_30' | '30_49' | '50_69' | '70_plus' | 'unspecified';
+  fluency: 'native' | 'fluent' | 'heritage' | 'learner';
+  consentGranted: boolean;
 }
 
 export interface KioskRecordingRecord {
   id: string;
   deck: 'word' | 'sentence' | 'idiom' | 'story';
   promptId: string;
+  packId?: string;
   speakerKey: string;
   speakerName: string;
   dialect: string;
   surethText: string;
   phoneticText?: string;
   englishText?: string;
+  addresseeContext?: string;
   speakerNote?: string;
-  // Extra metadata for idioms/sayings
   idiomTitle?: string;
   literalEnglish?: string;
   realMeaning?: string;
@@ -34,6 +38,15 @@ export interface KioskRecordingRecord {
   synced: boolean;
   publicUrl?: string;
   storagePath?: string;
+  status?: 'pending' | 'verified' | 'flagged';
+  upvotes?: number;
+  flags?: number;
+}
+
+export interface CommunityPreservationStats {
+  totalRecordings: number;
+  totalVoices: number;
+  villagesCount: number;
 }
 
 interface StoredQueueItem {
@@ -42,7 +55,7 @@ interface StoredQueueItem {
 }
 
 const DB_NAME = 'chaldean-kiosk-db';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const STORE_NAME = 'recordings';
 const PROFILE_STORAGE_KEY = 'chaldean-kiosk-speaker-profile';
 const RECORDED_INDEX_KEY = 'chaldean-kiosk-recorded-index';
@@ -127,6 +140,9 @@ export async function saveSpeakerProfile(
         loanword_style: profile.loanwordStyle,
         prefers_script: profile.prefersScript,
         pronunciation_notes: profile.pronunciationNotes || null,
+        age_group: profile.ageGroup || 'unspecified',
+        fluency: profile.fluency || 'native',
+        consent_granted: profile.consentGranted ?? true,
       },
       { onConflict: 'speaker_key' }
     );
@@ -158,9 +174,6 @@ function markPromptRecordedLocally(speakerKey: string, promptId: string) {
   }
 }
 
-/**
- * Fetches all prompt IDs already recorded by this speaker (combining Cloud + Local IndexedDB).
- */
 export async function fetchRecordedPromptsForSpeaker(speakerKey: string): Promise<{
   promptIds: Set<string>;
   cloudCount: number;
@@ -197,11 +210,49 @@ export async function fetchRecordedPromptsForSpeaker(speakerKey: string): Promis
       }
       cloudCount += (idiomRes.data || []).length;
     } catch {
-      // offline fallback gracefully uses local index
+      // offline fallback
     }
   }
 
   return { promptIds, cloudCount, pendingCount };
+}
+
+/**
+ * Live Community Preservation Counter (Recordings, Voices, Villages)
+ */
+export async function fetchCommunityPreservationStats(): Promise<CommunityPreservationStats> {
+  if (!supabase) {
+    const local = await getAllLocalItems();
+    const voices = new Set(local.map((i) => i.record.speakerKey));
+    const villages = new Set(local.map((i) => i.record.dialect));
+    return {
+      totalRecordings: local.length,
+      totalVoices: Math.max(1, voices.size),
+      villagesCount: Math.max(1, villages.size),
+    };
+  }
+
+  try {
+    const [recsRes, speakersRes] = await Promise.all([
+      supabase.from('training_recordings').select('dialect', { count: 'exact' }),
+      supabase.from('speaker_profiles').select('dialect', { count: 'exact' }),
+    ]);
+
+    const totalRecordings = recsRes.count ?? 0;
+    const totalVoices = speakersRes.count ?? (recsRes.data?.length ? 1 : 0);
+
+    const dialectSet = new Set<string>();
+    for (const r of recsRes.data || []) if (r.dialect) dialectSet.add(r.dialect);
+    for (const s of speakersRes.data || []) if (s.dialect) dialectSet.add(s.dialect);
+
+    return {
+      totalRecordings,
+      totalVoices,
+      villagesCount: Math.max(1, dialectSet.size),
+    };
+  } catch {
+    return { totalRecordings: 0, totalVoices: 0, villagesCount: 0 };
+  }
 }
 
 async function uploadSingleToCloud(
@@ -253,17 +304,20 @@ async function uploadSingleToCloud(
     const { error: dbErr } = await supabase.from('training_recordings').insert({
       deck: record.deck,
       prompt_id: record.promptId,
+      pack_id: record.packId || 'pack-greetings',
       speaker_key: record.speakerKey,
       speaker_name: record.speakerName,
       dialect: record.dialect,
       sureth_text: record.surethText,
       phonetic_text: record.phoneticText || null,
       english_text: record.englishText || null,
+      addressee_context: record.addresseeContext || null,
       speaker_note: record.speakerNote || null,
       duration_ms: record.durationMs,
       storage_path: storagePath,
       public_url: pub.publicUrl,
       mime_type: record.mimeType,
+      status: 'pending',
     });
     if (dbErr) return { ok: false, error: dbErr.message };
   }
@@ -271,12 +325,6 @@ async function uploadSingleToCloud(
   return { ok: true, publicUrl: pub.publicUrl, storagePath };
 }
 
-/**
- * Cloud-first save:
- * 1) Persists immediately to IndexedDB so a flaky phone network NEVER loses a take.
- * 2) Uploads directly to Supabase Cloud Storage + Postgres immediately.
- * 3) On successful cloud upload, clears the pending blob from IndexedDB so phone storage stays light!
- */
 export async function saveKioskRecording(
   recordInput: Omit<KioskRecordingRecord, 'id' | 'createdAt' | 'synced'>,
   blob: Blob
@@ -290,11 +338,13 @@ export async function saveKioskRecording(
     id: `${recordInput.speakerKey}-${recordInput.promptId}-${Date.now()}`,
     createdAt: new Date().toISOString(),
     synced: false,
+    status: 'pending',
+    upvotes: 0,
+    flags: 0,
   };
 
   markPromptRecordedLocally(record.speakerKey, record.promptId);
 
-  // Save safely to IndexedDB first as an offline crash-proof buffer
   try {
     await putLocalItem({ record, blob });
   } catch (err) {
@@ -313,7 +363,6 @@ export async function saveKioskRecording(
       publicUrl: uploadRes.publicUrl,
       storagePath: uploadRes.storagePath,
     };
-    // Remove blob from phone IndexedDB once confirmed safely in the cloud
     try {
       await deleteLocalItem(record.id);
     } catch {
@@ -325,9 +374,6 @@ export async function saveKioskRecording(
   return { synced: false, record, error: uploadRes.error };
 }
 
-/**
- * Flushes any offline/pending recordings stored in IndexedDB up to Supabase Cloud.
- */
 export async function flushPendingCloudUploads(): Promise<{
   uploaded: number;
   remaining: number;
@@ -348,4 +394,75 @@ export async function flushPendingCloudUploads(): Promise<{
   }
 
   return { uploaded, remaining: pending.length - uploaded };
+}
+
+// =============================================================================
+// COMMUNITY LISTEN & VERIFY + LIVING DIALECT ATLAS QUERIES
+// =============================================================================
+
+export interface CommunityFeedRecording {
+  id: string;
+  prompt_id: string;
+  deck: string;
+  speaker_name: string;
+  dialect: string;
+  english_text: string;
+  addressee_context?: string;
+  sureth_text?: string;
+  public_url: string;
+  duration_ms: number;
+  upvotes: number;
+  flags: number;
+  created_at: string;
+}
+
+export async function fetchCommunityVerificationFeed(limit = 30): Promise<CommunityFeedRecording[]> {
+  if (!supabase) return [];
+  try {
+    const { data } = await supabase
+      .from('training_recordings')
+      .select('id, prompt_id, deck, speaker_name, dialect, english_text, addressee_context, sureth_text, public_url, duration_ms, upvotes, flags, created_at')
+      .neq('status', 'flagged')
+      .order('created_at', { ascending: false })
+      .limit(limit);
+    return (data as CommunityFeedRecording[]) || [];
+  } catch {
+    return [];
+  }
+}
+
+export async function fetchDialectComparisonRecordings(promptId: string): Promise<CommunityFeedRecording[]> {
+  if (!supabase) return [];
+  try {
+    const { data } = await supabase
+      .from('training_recordings')
+      .select('id, prompt_id, deck, speaker_name, dialect, english_text, addressee_context, sureth_text, public_url, duration_ms, upvotes, flags, created_at')
+      .eq('prompt_id', promptId)
+      .neq('status', 'flagged')
+      .order('upvotes', { ascending: false });
+    return (data as CommunityFeedRecording[]) || [];
+  } catch {
+    return [];
+  }
+}
+
+export async function voteOnRecording(params: {
+  recordingId: string;
+  voteType: 'up' | 'flag';
+  suggestedSureth?: string;
+  reviewerDialect?: string;
+}): Promise<{ ok: boolean; error?: string }> {
+  if (!supabase) return { ok: false, error: 'Database not connected' };
+  try {
+    const { error } = await supabase.rpc('vote_on_recording', {
+      rec_id: params.recordingId,
+      vote_type: params.voteType,
+      suggested_text: params.suggestedSureth?.trim() || null,
+      rev_dialect: params.reviewerDialect?.trim() || null,
+    });
+    if (error) return { ok: false, error: error.message };
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'Network error' };
+  }
 }

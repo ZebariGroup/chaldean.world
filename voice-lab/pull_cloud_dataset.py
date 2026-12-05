@@ -104,6 +104,8 @@ def main():
     load_env()
     parser = argparse.ArgumentParser(description="Pull Chaldean parent recordings from Supabase to GPU dataset")
     parser.add_argument("--speaker", help="Speaker key to pull (e.g., baba, yima)")
+    parser.add_argument("--dialect", help="Filter by specific dialect (e.g. 'Tel Keppe', 'Alqosh')")
+    parser.add_argument("--verified-only", action="store_true", help="Only pull community-verified recordings (upvotes >= 2, flags == 0)")
     parser.add_argument("--all", action="store_true", help="Pull all speakers separately")
     parser.add_argument("--output", default=str(ROOT / "voice-lab" / "dataset"), help="Output base folder")
     parser.add_argument("--trim-db", type=int, default=32)
@@ -124,7 +126,7 @@ def main():
         speaker_keys = sorted(set(profile_by_key.keys()) | {r["speaker_key"] for r in rec_speakers})
     else:
         print("Available speakers in cloud:", list(profile_by_key.keys()) or "(none yet)")
-        raise SystemExit("Pass --speaker <key> (e.g. --speaker baba) or --all")
+        raise SystemExit("Pass --speaker <key> (e.g. --speaker baba), --dialect <name>, or --all")
 
     for spk in speaker_keys:
         out_dir = Path(args.output) / spk
@@ -138,12 +140,17 @@ def main():
                 json.dumps(profile_by_key[spk], ensure_ascii=False, indent=2), encoding="utf-8"
             )
 
-        recordings = rest_get(
-            base_url,
-            api_key,
-            "training_recordings",
-            {"select": "*", "speaker_key": f"eq.{spk}", "order": "created_at.asc"},
-        )
+        query_params = {
+            "select": "*",
+            "speaker_key": f"eq.{spk}",
+            "order": "created_at.asc",
+        }
+        if args.dialect:
+            query_params["dialect"] = f"eq.{args.dialect}"
+        if args.verified_only:
+            query_params["status"] = "eq.verified"
+
+        recordings = rest_get(base_url, api_key, "training_recordings", query_params)
         idioms = rest_get(
             base_url,
             api_key,

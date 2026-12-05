@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Link } from 'react-router-dom';
 import {
   Mic,
   Square,
@@ -9,40 +8,41 @@ import {
   Cloud,
   CloudOff,
   Loader2,
-  Play,
-  RotateCcw,
-  Sparkles,
   User,
   Sun,
   Moon,
-  BookOpen,
-  MessageSquareQuote,
-  ScrollText,
-  SlidersHorizontal,
-  PlusCircle,
   Volume2,
   GraduationCap,
+  Share2,
+  Check,
+  ThumbsUp,
+  Flag,
+  MapPin,
 } from 'lucide-react';
-import { dictionaryById } from '../data/dictionary';
-import { getPriorityRecordingWordIds } from '../data/units';
+import { Link } from 'react-router-dom';
 import {
-  surethTrainingPrompts,
-  idiomAndHeritagePrompts,
-} from '../data/trainingPrompts';
+  ELICITATION_PACKS,
+  type ElicitationPack,
+  type ElicitationPrompt,
+} from '../data/elicitationPacks';
 import {
+  fetchCommunityPreservationStats,
+  fetchCommunityVerificationFeed,
+  fetchDialectComparisonRecordings,
   fetchRecordedPromptsForSpeaker,
   flushPendingCloudUploads,
   loadSavedSpeakerProfile,
   saveKioskRecording,
   saveSpeakerProfile,
+  voteOnRecording,
+  type CommunityFeedRecording,
+  type CommunityPreservationStats,
   type SpeakerLocalizationProfile,
 } from '../services/kioskStorage';
 import { isSupabaseConfigured } from '../services/supabase';
 import { useTheme } from '../context/ThemeContext';
-import { formatSyllables } from '../utils/phonetics';
 
-type KioskDeck = 'words' | 'sentences' | 'idioms';
-type IdiomSubMode = 'custom' | 'prompts';
+type KioskView = 'record' | 'verify' | 'dialects';
 
 const VILLAGES = [
   'Tel Keppe',
@@ -55,16 +55,19 @@ const VILLAGES = [
   'Zakho',
   'Dohok',
   'Mosul',
+  'Manghesh',
+  'Ankawa',
   'Other',
 ];
 
 function playSoftChime() {
   try {
-    const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
     if (!AudioCtx) return;
     const ctx = new AudioCtx();
     const now = ctx.currentTime;
-
     [523.25, 659.25].forEach((freq, idx) => {
       const osc = ctx.createOscillator();
       const gain = ctx.createGain();
@@ -79,7 +82,7 @@ function playSoftChime() {
       osc.stop(now + idx * 0.09 + 0.26);
     });
   } catch {
-    // ignore audio autoplay restrictions
+    // audio autoplay fallback
   }
 }
 
@@ -95,52 +98,57 @@ function slugKey(name: string): string {
 export default function Kiosk() {
   const { resolvedTheme, toggleTheme } = useTheme();
 
-  // Speaker & Localization Questionnaire state
-  const [speaker, setSpeaker] = useState<SpeakerLocalizationProfile | null>(
-    () => loadSavedSpeakerProfile()
-  );
-  const [showSetup, setShowSetup] = useState<boolean>(() => !loadSavedSpeakerProfile());
+  // Active View: Record (Default Kiosk) | Verify (Community Feed) | Dialects (Living Atlas)
+  const [view, setView] = useState<KioskView>('record');
 
-  // Setup Form State
+  // Speaker Profile (Dialect Passport)
+  const [speaker, setSpeaker] = useState<SpeakerLocalizationProfile | null>(() =>
+    loadSavedSpeakerProfile()
+  );
+  const [showPassport, setShowPassport] = useState<boolean>(() => !loadSavedSpeakerProfile());
+
+  // Passport Form Draft State
   const [draftName, setDraftName] = useState(speaker?.speakerName || 'Baba');
-  const [draftRole, setDraftRole] = useState(speaker?.roleLabel || 'Father (Baba)');
+  const [isAnonymous, setIsAnonymous] = useState(speaker?.speakerName.startsWith('Anonymous') || false);
+  const [draftRole, setDraftRole] = useState(speaker?.roleLabel || 'Parent');
   const [draftDialect, setDraftDialect] = useState(speaker?.dialect || 'Tel Keppe');
+  const [draftAge, setDraftAge] = useState<SpeakerLocalizationProfile['ageGroup']>(
+    speaker?.ageGroup || '50_69'
+  );
+  const [draftFluency, setDraftFluency] = useState<SpeakerLocalizationProfile['fluency']>(
+    speaker?.fluency || 'native'
+  );
+  const [draftConsent, setDraftConsent] = useState(speaker?.consentGranted ?? true);
+  const [showAdvancedPassport, setShowAdvancedPassport] = useState(false);
   const [draftVillage, setDraftVillage] = useState(speaker?.villageOrigin || '');
   const [draftGrewUp, setDraftGrewUp] = useState(speaker?.grewUpWhere || '');
-  const [draftLoanwords, setDraftLoanwords] = useState<SpeakerLocalizationProfile['loanwordStyle']>(
-    speaker?.loanwordStyle || 'natural_mix'
-  );
-  const [draftPrefersScript, setDraftPrefersScript] = useState(speaker?.prefersScript ?? false);
-  const [draftNotes, setDraftNotes] = useState(speaker?.pronunciationNotes || '');
-  const [showExtraQuestions, setShowExtraQuestions] = useState(false);
 
-  // Kiosk Decks & Navigation
-  const [deck, setDeck] = useState<KioskDeck>('words');
-  const [wordIdx, setWordIdx] = useState(0);
-  const [sentenceIdx, setSentenceIdx] = useState(0);
-  const [idiomSubMode, setIdiomSubMode] = useState<IdiomSubMode>('custom');
-  const [idiomPromptIdx, setIdiomPromptIdx] = useState(0);
+  // Elicitation Packs State
+  const [activePackId, setActivePackId] = useState<string>('pack-greetings');
+  const [promptIdx, setPromptIdx] = useState<number>(0);
+  const [packFinished, setPackFinished] = useState(false);
+  const [showPackPicker, setShowPackPicker] = useState(false);
 
-  // Optional dialect override note per card (so transcript matches what parent actually said!)
-  const [customTranscript, setCustomTranscript] = useState('');
-  const [showDialectEdit, setShowDialectEdit] = useState(false);
-  const [showScriptOnCard, setShowScriptOnCard] = useState(speaker?.prefersScript ?? false);
+  // Optional manual spelling note per take (collapsed by default so elders just speak!)
+  const [optionalSpelling, setOptionalSpelling] = useState('');
+  const [showSpellingInput, setShowSpellingInput] = useState(false);
   const [autoAdvance, setAutoAdvance] = useState(true);
 
-  // Custom Idiom / Saying fields
-  const [idiomTitle, setIdiomTitle] = useState('');
-  const [idiomSureth, setIdiomSureth] = useState('');
-  const [idiomLiteral, setIdiomLiteral] = useState('');
-  const [idiomMeaning, setIdiomMeaning] = useState('');
-  const [idiomWhen, setIdiomWhen] = useState('');
-
-  // Cloud & Recorded Progress
-  const [recordedSet, setRecordedSet] = useState<Set<string>>(new Set());
-  const [cloudTotal, setCloudTotal] = useState(0);
+  // Cloud Counters & Recorded Sets
+  const [recordedPromptIds, setRecordedPromptIds] = useState<Set<string>>(new Set());
+  const [cloudCount, setCloudCount] = useState(0);
   const [pendingUploads, setPendingUploads] = useState(0);
   const [syncingPending, setSyncingPending] = useState(false);
+  const [communityStats, setCommunityStats] = useState<CommunityPreservationStats>({
+    totalRecordings: 0,
+    totalVoices: 0,
+    villagesCount: 0,
+  });
 
-  // Live Recorder State
+  // Share Feedback State
+  const [copiedShare, setCopiedShare] = useState(false);
+
+  // Recorder State
   const [isRecording, setIsRecording] = useState(false);
   const [tapModeActive, setTapModeActive] = useState(false);
   const [elapsedMs, setElapsedMs] = useState(0);
@@ -150,9 +158,15 @@ export default function Kiosk() {
     url: string;
     synced: boolean;
     label: string;
-    error?: string;
   } | null>(null);
   const [micError, setMicError] = useState<string | null>(null);
+
+  // Community Feed State (Verify & Atlas)
+  const [feedItems, setFeedItems] = useState<CommunityFeedRecording[]>([]);
+  const [feedLoading, setFeedLoading] = useState(false);
+  const [votedIds, setVotedIds] = useState<Set<string>>(new Set());
+  const [atlasPromptId, setAtlasPromptId] = useState<string>('greet-hello-male');
+  const [atlasRecordings, setAtlasRecordings] = useState<CommunityFeedRecording[]>([]);
 
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const chunksRef = useRef<BlobPart[]>([]);
@@ -163,148 +177,53 @@ export default function Kiosk() {
   const audioCtxRef = useRef<AudioContext | null>(null);
   const timerRef = useRef<number | null>(null);
 
-  const orderedWords = useMemo(
-    () => getPriorityRecordingWordIds().map((id) => dictionaryById[id]).filter(Boolean),
-    []
+  const activePack = useMemo(
+    () => ELICITATION_PACKS.find((p) => p.id === activePackId) || ELICITATION_PACKS[0],
+    [activePackId]
   );
+  const currentPrompt: ElicitationPrompt = activePack.prompts[promptIdx] || activePack.prompts[0];
 
-  // Refresh recorded count + flush any pending offline takes when speaker changes or network returns
-  const refreshCloudState = useCallback(async (spkKey: string) => {
-    const res = await fetchRecordedPromptsForSpeaker(spkKey);
-    setRecordedSet(res.promptIds);
-    setCloudTotal(res.cloudCount);
-    setPendingUploads(res.pendingCount);
+  const refreshState = useCallback(async (spkKey: string) => {
+    const [rec, stats] = await Promise.all([
+      fetchRecordedPromptsForSpeaker(spkKey),
+      fetchCommunityPreservationStats(),
+    ]);
+    setRecordedPromptIds(rec.promptIds);
+    setCloudCount(rec.cloudCount);
+    setPendingUploads(rec.pendingCount);
+    setCommunityStats(stats);
+  }, []);
+
+  useEffect(() => {
+    fetchCommunityPreservationStats().then(setCommunityStats);
   }, []);
 
   useEffect(() => {
     if (!speaker) return;
-    setShowScriptOnCard(speaker.prefersScript);
-    refreshCloudState(speaker.speakerKey);
+    refreshState(speaker.speakerKey);
+  }, [speaker, refreshState]);
 
-    // Jump to first unrecorded word automatically on open
-    fetchRecordedPromptsForSpeaker(speaker.speakerKey).then(({ promptIds }) => {
-      const firstUnrecorded = orderedWords.findIndex((w) => !promptIds.has(w.id));
-      if (firstUnrecorded >= 0) setWordIdx(firstUnrecorded);
-    });
-  }, [speaker, orderedWords, refreshCloudState]);
-
-  useEffect(() => {
-    const handleOnline = async () => {
-      if (!speaker) return;
-      const res = await flushPendingCloudUploads();
-      if (res.uploaded > 0) refreshCloudState(speaker.speakerKey);
-    };
-    window.addEventListener('online', handleOnline);
-    return () => window.removeEventListener('online', handleOnline);
-  }, [speaker, refreshCloudState]);
-
+  // Clean up recording object URLs
   useEffect(() => {
     return () => {
       if (lastTake?.url) URL.revokeObjectURL(lastTake.url);
     };
   }, [lastTake]);
 
-  // Reset per-card helper states when switching cards
-  const resetCardState = () => {
-    setCustomTranscript('');
-    setShowDialectEdit(false);
-    setMicError(null);
-  };
-
-  const currentWord = orderedWords[wordIdx] || orderedWords[0];
-  const currentSentence = surethTrainingPrompts[sentenceIdx] || surethTrainingPrompts[0];
-  const currentIdiomPrompt = idiomAndHeritagePrompts[idiomPromptIdx] || idiomAndHeritagePrompts[0];
-
-  const activeCard = useMemo(() => {
-    if (deck === 'words') {
-      return {
-        deck: 'word' as const,
-        promptId: currentWord.id,
-        sureth: currentWord.word,
-        phonetic: formatSyllables(currentWord.phonetic),
-        script: currentWord.script,
-        english: currentWord.translation,
-        badge: currentWord.category,
-        index: wordIdx,
-        total: orderedWords.length,
-      };
+  // Load Verify Feed when switching to Verify tab
+  useEffect(() => {
+    if (view === 'verify') {
+      setFeedLoading(true);
+      fetchCommunityVerificationFeed(40).then((items) => {
+        setFeedItems(items);
+        setFeedLoading(false);
+      });
+    } else if (view === 'dialects') {
+      fetchDialectComparisonRecordings(atlasPromptId).then(setAtlasRecordings);
     }
-    if (deck === 'sentences') {
-      return {
-        deck: 'sentence' as const,
-        promptId: currentSentence.id,
-        sureth: currentSentence.sureth,
-        phonetic: currentSentence.phonetic,
-        script: currentSentence.script,
-        english: currentSentence.english,
-        badge: currentSentence.focus,
-        index: sentenceIdx,
-        total: surethTrainingPrompts.length,
-      };
-    }
-    if (idiomSubMode === 'prompts') {
-      return {
-        deck: currentIdiomPrompt.kind,
-        promptId: currentIdiomPrompt.id,
-        sureth: currentIdiomPrompt.title,
-        phonetic: currentIdiomPrompt.hintSureth || '',
-        script: '',
-        english: currentIdiomPrompt.promptQuestion,
-        badge: currentIdiomPrompt.kind === 'story' ? 'Oral Heritage Story' : 'Old Saying / Mathla',
-        index: idiomPromptIdx,
-        total: idiomAndHeritagePrompts.length,
-      };
-    }
-    return {
-      deck: 'idiom' as const,
-      promptId: `custom-idiom-${Date.now()}`,
-      sureth: idiomSureth || idiomTitle || 'Dad / Mom Custom Saying',
-      phonetic: '',
-      script: '',
-      english: idiomMeaning || idiomLiteral || 'Recorded custom Sureth saying & explanation',
-      badge: 'New Custom Saying',
-      index: 0,
-      total: 1,
-    };
-  }, [
-    deck,
-    currentWord,
-    wordIdx,
-    orderedWords.length,
-    currentSentence,
-    sentenceIdx,
-    idiomSubMode,
-    currentIdiomPrompt,
-    idiomPromptIdx,
-    idiomTitle,
-    idiomSureth,
-    idiomLiteral,
-    idiomMeaning,
-  ]);
+  }, [view, atlasPromptId]);
 
-  const goNext = useCallback(() => {
-    resetCardState();
-    if (deck === 'words') {
-      setWordIdx((i) => Math.min(orderedWords.length - 1, i + 1));
-    } else if (deck === 'sentences') {
-      setSentenceIdx((i) => Math.min(surethTrainingPrompts.length - 1, i + 1));
-    } else if (idiomSubMode === 'prompts') {
-      setIdiomPromptIdx((i) => Math.min(idiomAndHeritagePrompts.length - 1, i + 1));
-    }
-  }, [deck, orderedWords.length, idiomSubMode]);
-
-  const goPrev = useCallback(() => {
-    resetCardState();
-    if (deck === 'words') {
-      setWordIdx((i) => Math.max(0, i - 1));
-    } else if (deck === 'sentences') {
-      setSentenceIdx((i) => Math.max(0, i - 1));
-    } else if (idiomSubMode === 'prompts') {
-      setIdiomPromptIdx((i) => Math.max(0, i - 1));
-    }
-  }, [deck, idiomSubMode]);
-
-  const cleanupAudioGraph = () => {
+  const cleanupAudio = () => {
     if (analyserRafRef.current) {
       cancelAnimationFrame(analyserRafRef.current);
       analyserRafRef.current = null;
@@ -352,9 +271,10 @@ export default function Kiosk() {
       });
       streamRef.current = stream;
 
-      // Live volume meter so elders clearly see their voice being heard!
       try {
-        const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+        const AudioCtx =
+          window.AudioContext ||
+          (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
         const ctx = new AudioCtx();
         audioCtxRef.current = ctx;
         const source = ctx.createMediaStreamSource(stream);
@@ -385,10 +305,7 @@ export default function Kiosk() {
           ? 'audio/mp4'
           : '';
 
-      const recorder = mimeType
-        ? new MediaRecorder(stream, { mimeType })
-        : new MediaRecorder(stream);
-
+      const recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
       chunksRef.current = [];
       recordStartRef.current = Date.now();
       setElapsedMs(0);
@@ -397,16 +314,9 @@ export default function Kiosk() {
         setElapsedMs(Date.now() - recordStartRef.current);
       }, 100);
 
-      // Snapshot active card metadata at recording start
-      const snapCard = { ...activeCard };
-      const snapCustomText = customTranscript.trim();
-      const snapIdiom = {
-        title: idiomTitle.trim() || (idiomSubMode === 'prompts' ? currentIdiomPrompt.title : 'Family Saying'),
-        sureth: idiomSureth.trim(),
-        literal: idiomLiteral.trim(),
-        meaning: idiomMeaning.trim(),
-        when: idiomWhen.trim(),
-      };
+      const snapPrompt = { ...currentPrompt };
+      const snapPack = { ...activePack };
+      const snapSpelling = optionalSpelling.trim();
 
       recorder.ondataavailable = (ev) => {
         if (ev.data.size > 0) chunksRef.current.push(ev.data);
@@ -414,35 +324,29 @@ export default function Kiosk() {
 
       recorder.onstop = async () => {
         const durationMs = Math.max(300, Date.now() - recordStartRef.current);
-        cleanupAudioGraph();
+        cleanupAudio();
 
         const blob = new Blob(chunksRef.current, { type: recorder.mimeType || 'audio/webm' });
         if (blob.size < 400) {
-          setMicError('Recording was too short—hold the button a little longer while speaking!');
+          setMicError('Recording was too short—hold or tap the mic while speaking!');
           return;
         }
 
         const previewObjUrl = URL.createObjectURL(blob);
         setUploading(true);
 
-        const isCustomIdiom = deck === 'idioms' && idiomSubMode === 'custom';
-        const finalSureth = snapCustomText || (isCustomIdiom ? snapIdiom.sureth || snapIdiom.title : snapCard.sureth);
-
-        const saveRes = await saveKioskRecording(
+        const res = await saveKioskRecording(
           {
-            deck: snapCard.deck,
-            promptId: isCustomIdiom ? `custom-idiom-${Date.now()}` : snapCard.promptId,
+            deck: snapPack.id === 'pack-idioms' ? 'idiom' : 'sentence',
+            promptId: snapPrompt.id,
+            packId: snapPack.id,
             speakerKey: speaker.speakerKey,
             speakerName: speaker.speakerName,
             dialect: speaker.dialect,
-            surethText: finalSureth,
-            phoneticText: snapCard.phonetic,
-            englishText: snapCard.english,
-            speakerNote: snapCustomText ? `Dialect variant noted: ${snapCustomText}` : undefined,
-            idiomTitle: deck === 'idioms' ? snapIdiom.title : undefined,
-            literalEnglish: deck === 'idioms' ? snapIdiom.literal : undefined,
-            realMeaning: deck === 'idioms' ? snapIdiom.meaning : undefined,
-            whenUsed: deck === 'idioms' ? snapIdiom.when : undefined,
+            surethText: snapSpelling || snapPrompt.englishPrompt,
+            englishText: snapPrompt.englishPrompt,
+            addresseeContext: snapPrompt.contextTag,
+            speakerNote: snapSpelling ? `Spelling noted by speaker: ${snapSpelling}` : undefined,
             durationMs,
             mimeType: blob.type || 'audio/webm',
           },
@@ -456,29 +360,27 @@ export default function Kiosk() {
           if (prev?.url) URL.revokeObjectURL(prev.url);
           return {
             url: previewObjUrl,
-            synced: saveRes.synced,
-            label: finalSureth,
-            error: saveRes.error,
+            synced: res.synced,
+            label: snapPrompt.englishPrompt,
           };
         });
 
-        setRecordedSet((prev) => new Set(prev).add(snapCard.promptId));
-        if (saveRes.synced) {
-          setCloudTotal((c) => c + 1);
-        } else {
-          setPendingUploads((p) => p + 1);
-        }
+        setRecordedPromptIds((prev) => new Set(prev).add(snapPrompt.id));
+        if (res.synced) setCloudCount((c) => c + 1);
+        else setPendingUploads((p) => p + 1);
 
-        if (isCustomIdiom) {
-          setIdiomTitle('');
-          setIdiomSureth('');
-          setIdiomLiteral('');
-          setIdiomMeaning('');
-          setIdiomWhen('');
-        } else if (autoAdvance && (deck === 'words' || deck === 'sentences')) {
+        setOptionalSpelling('');
+        setShowSpellingInput(false);
+
+        // Auto-advance inside the 10-card pack
+        if (autoAdvance) {
           window.setTimeout(() => {
-            goNext();
-          }, 950);
+            if (promptIdx < activePack.prompts.length - 1) {
+              setPromptIdx((i) => i + 1);
+            } else {
+              setPackFinished(true);
+            }
+          }, 850);
         }
       };
 
@@ -486,29 +388,21 @@ export default function Kiosk() {
       recorder.start();
       setIsRecording(true);
     } catch {
-      cleanupAudioGraph();
-      setMicError('Please allow microphone access when your phone asks, then press the mic again.');
+      cleanupAudio();
+      setMicError('Please allow microphone access in your browser settings and try again.');
     }
   }, [
     speaker,
     isRecording,
     uploading,
-    activeCard,
-    customTranscript,
-    idiomTitle,
-    idiomSureth,
-    idiomLiteral,
-    idiomMeaning,
-    idiomWhen,
-    deck,
-    idiomSubMode,
-    currentIdiomPrompt.title,
+    currentPrompt,
+    activePack,
+    optionalSpelling,
     autoAdvance,
-    goNext,
+    promptIdx,
   ]);
 
-  // Dual-mode gesture: Hold >= 450ms -> Hold-to-Talk; Quick tap < 450ms -> Tap-to-Start / Tap-to-Stop!
-  const handleMicPointerDown = (e: React.PointerEvent) => {
+  const handleMicDown = (e: React.PointerEvent) => {
     e.preventDefault();
     if (uploading) return;
     if (isRecording) {
@@ -519,7 +413,7 @@ export default function Kiosk() {
     startRecording();
   };
 
-  const handleMicPointerUp = (e: React.PointerEvent) => {
+  const handleMicUp = (e: React.PointerEvent) => {
     e.preventDefault();
     if (!isRecording) return;
     const heldMs = Date.now() - pressStartRef.current;
@@ -530,147 +424,197 @@ export default function Kiosk() {
     }
   };
 
-  const handleFinishSetup = async (e: React.FormEvent) => {
+  const handleSavePassport = async (e: React.FormEvent) => {
     e.preventDefault();
-    const cleanedName = draftName.trim() || 'Baba';
+    const finalName = isAnonymous
+      ? `Anonymous (${draftDialect})`
+      : draftName.trim() || 'Baba';
+
     const profile: SpeakerLocalizationProfile = {
-      speakerKey: slugKey(cleanedName),
-      speakerName: cleanedName,
+      speakerKey: slugKey(finalName),
+      speakerName: finalName,
       roleLabel: draftRole,
       dialect: draftDialect,
       villageOrigin: draftVillage.trim() || draftDialect,
       grewUpWhere: draftGrewUp.trim(),
-      loanwordStyle: draftLoanwords,
-      prefersScript: draftPrefersScript,
-      pronunciationNotes: draftNotes.trim(),
+      loanwordStyle: 'natural_mix',
+      prefersScript: false,
+      pronunciationNotes: '',
+      ageGroup: draftAge,
+      fluency: draftFluency,
+      consentGranted: draftConsent,
     };
+
     await saveSpeakerProfile(profile);
     setSpeaker(profile);
-    setShowSetup(false);
+    setShowPassport(false);
+  };
+
+  const handleShare = async () => {
+    const text = `Help preserve our Chaldean language! Record 10 everyday phrases in your village dialect on Chaldean World — takes just 2 minutes on your phone:`;
+    const url = 'https://chaldeanworld.com';
+
+    if (navigator.share) {
+      try {
+        await navigator.share({ title: 'Chaldean World — Voice Preservation Project', text, url });
+        return;
+      } catch {
+        // share cancelled
+      }
+    }
+
+    navigator.clipboard.writeText(`${text} ${url}`);
+    setCopiedShare(true);
+    window.setTimeout(() => setCopiedShare(false), 3000);
+  };
+
+  const handleVote = async (recordingId: string, voteType: 'up' | 'flag', suggestedText?: string) => {
+    setVotedIds((prev) => new Set(prev).add(recordingId));
+    await voteOnRecording({
+      recordingId,
+      voteType,
+      suggestedSureth: suggestedText,
+      reviewerDialect: speaker?.dialect,
+    });
+    setFeedItems((prev) =>
+      prev.map((item) =>
+        item.id === recordingId
+          ? {
+              ...item,
+              upvotes: voteType === 'up' ? item.upvotes + 1 : item.upvotes,
+              flags: voteType === 'flag' ? item.flags + 1 : item.flags,
+            }
+          : item
+      )
+    );
   };
 
   const handleManualFlush = async () => {
     if (!speaker || syncingPending) return;
     setSyncingPending(true);
     await flushPendingCloudUploads();
-    await refreshCloudState(speaker.speakerKey);
+    await refreshState(speaker.speakerKey);
     setSyncingPending(false);
   };
 
-  // ===========================================================================
-  // SCREEN 1: Quick Speaker Setup & Localization Questionnaire
-  // ===========================================================================
-  if (showSetup || !speaker) {
-    return (
-      <div className="min-h-[100dvh] bg-parchment-50 text-ink-900 dark:bg-lapis-950 dark:text-parchment-50 flex flex-col">
-        <header className="px-4 sm:px-6 py-4 flex items-center justify-between max-w-2xl w-full mx-auto">
-          <div className="flex items-center gap-2.5">
-            <img src="/assyrian-star.svg" alt="" className="w-9 h-9" />
-            <div>
-              <span className="font-display text-lg font-bold text-lapis-700 dark:text-white block leading-tight">
-                Chaldean World
-              </span>
-              <span className="text-[11px] font-extrabold uppercase tracking-wider text-gold-700 dark:text-gold-400">
-                Voice Preservation Mode
-              </span>
-            </div>
-          </div>
+  const switchPack = (pack: ElicitationPack) => {
+    setActivePackId(pack.id);
+    setPromptIdx(0);
+    setPackFinished(false);
+    setShowPackPicker(false);
+    setOptionalSpelling('');
+    setShowSpellingInput(false);
+  };
 
-          <div className="flex items-center gap-2">
-            <Link
-              to="/learn"
-              className="text-xs font-bold px-3 py-2 rounded-full bg-white dark:bg-lapis-900 border border-parchment-200 dark:border-lapis-800 text-ink-600 dark:text-parchment-200 hover:border-lapis-400"
-            >
-              Learner App →
-            </Link>
-            <button
-              type="button"
-              onClick={toggleTheme}
-              aria-label="Toggle light or dark mode"
-              className="p-2.5 rounded-full bg-white dark:bg-lapis-900 border border-parchment-200 dark:border-lapis-800"
-            >
-              {resolvedTheme === 'dark' ? (
-                <Sun className="w-5 h-5 text-gold-400" />
-              ) : (
-                <Moon className="w-5 h-5 text-lapis-600" />
-              )}
-            </button>
+  const isRecordedCurrent = recordedPromptIds.has(currentPrompt.id);
+  const recordedInPackCount = activePack.prompts.filter((p) => recordedPromptIds.has(p.id)).length;
+  const secondsText = (elapsedMs / 1000).toFixed(1);
+
+  // ===========================================================================
+  // SCREEN 1: DIALECT PASSPORT & OPEN PRESERVATION CONSENT MODAL
+  // ===========================================================================
+  if (showPassport || !speaker) {
+    return (
+      <div className="min-h-[100dvh] bg-parchment-50 text-ink-900 dark:bg-lapis-950 dark:text-parchment-50 flex flex-col justify-between p-4 sm:p-6 select-none">
+        <header className="flex items-center justify-between max-w-lg w-full mx-auto pt-safe">
+          <div className="flex items-center gap-2.5">
+            <img src="/assyrian-star.svg" alt="" className="w-8 h-8" />
+            <span className="font-display text-lg font-bold text-lapis-700 dark:text-white">
+              Chaldean World
+            </span>
           </div>
+          <button
+            type="button"
+            onClick={toggleTheme}
+            aria-label="Toggle theme"
+            className="p-2.5 rounded-full bg-white dark:bg-lapis-900 border border-parchment-200 dark:border-lapis-800"
+          >
+            {resolvedTheme === 'dark' ? <Sun className="w-4 h-4 text-gold-400" /> : <Moon className="w-4 h-4 text-lapis-600" />}
+          </button>
         </header>
 
-        <main className="flex-1 max-w-2xl w-full mx-auto px-4 sm:px-6 pb-10">
+        <main className="max-w-lg w-full mx-auto my-auto py-4">
           <form
-            onSubmit={handleFinishSetup}
-            className="rounded-3xl bg-white dark:bg-lapis-900 border border-parchment-200 dark:border-lapis-800 shadow-card p-6 sm:p-8 space-y-6"
+            onSubmit={handleSavePassport}
+            className="rounded-3xl bg-white dark:bg-lapis-900 border border-parchment-200 dark:border-lapis-800 shadow-card p-6 space-y-5"
           >
-            <div className="text-center space-y-2">
-              <h1 className="font-display text-3xl sm:text-4xl font-bold text-lapis-700 dark:text-white">
-                Shlama! Who is speaking today?
+            <div className="text-center space-y-1.5">
+              <span className="text-xs font-extrabold uppercase tracking-wider text-gold-700 dark:text-gold-400">
+                Preserve Our Spoken Heritage
+              </span>
+              <h1 className="font-display text-2xl sm:text-3xl font-bold text-lapis-700 dark:text-white">
+                Dialect Passport
               </h1>
-              <p className="text-base text-ink-600 dark:text-parchment-200">
-                Every recording is saved safely to the cloud to preserve your voice and train Chaldean World&apos;s Sureth AI.
+              <p className="text-sm text-ink-600 dark:text-parchment-200 leading-relaxed">
+                Take 2 minutes to record everyday phrases in how <em>your family</em> speaks Sureth. No right or wrong—all village dialects belong here!
               </p>
             </div>
 
-            {/* Huge 1-Tap Parent Presets */}
-            <div className="grid grid-cols-3 gap-3">
+            {/* Quick Speaker Selector */}
+            <div className="grid grid-cols-3 gap-2">
               {[
-                { name: 'Baba', role: 'Father (Baba)', emoji: '👨' },
-                { name: 'Yima', role: 'Mother (Yima)', emoji: '👩' },
-                { name: '', role: 'Family Elder', emoji: '✨' },
-              ].map((preset) => {
-                const selected =
-                  preset.name ? draftName === preset.name : draftName !== 'Baba' && draftName !== 'Yima';
-                return (
-                  <button
-                    key={preset.role}
-                    type="button"
-                    onClick={() => {
-                      setDraftName(preset.name || '');
-                      setDraftRole(preset.role);
-                    }}
-                    className={`p-4 rounded-2xl border-2 text-center transition-all ${
-                      selected
-                        ? 'border-lapis-600 dark:border-gold-400 bg-lapis-50 dark:bg-lapis-800 shadow-sm'
-                        : 'border-parchment-200 dark:border-lapis-800 bg-parchment-50 dark:bg-lapis-950'
-                    }`}
-                  >
-                    <span className="text-3xl block mb-1">{preset.emoji}</span>
-                    <span className="font-bold text-base block">
-                      {preset.name || 'Other'}
-                    </span>
-                  </button>
-                );
-              })}
+                { label: 'Baba', name: 'Baba', role: 'Father (Baba)' },
+                { label: 'Yima', name: 'Yima', role: 'Mother (Yima)' },
+                { label: 'Me', name: 'Contributor', role: 'Speaker' },
+              ].map((opt) => (
+                <button
+                  key={opt.label}
+                  type="button"
+                  onClick={() => {
+                    setIsAnonymous(false);
+                    setDraftName(opt.name);
+                    setDraftRole(opt.role);
+                  }}
+                  className={`py-3 px-2 rounded-2xl border-2 font-bold text-sm text-center transition-all ${
+                    !isAnonymous && draftName === opt.name
+                      ? 'border-lapis-600 dark:border-gold-400 bg-lapis-50 dark:bg-lapis-800'
+                      : 'border-parchment-200 dark:border-lapis-800 bg-parchment-50 dark:bg-lapis-950'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
             </div>
 
+            {/* Name / Anonymous */}
             <div>
-              <label htmlFor="kiosk-speaker-name" className="block text-sm font-bold mb-1.5">
-                Speaker Name
-              </label>
+              <div className="flex items-center justify-between mb-1.5">
+                <label htmlFor="passport-name" className="text-xs font-bold uppercase tracking-wider text-ink-500 dark:text-parchment-300">
+                  Speaker Name
+                </label>
+                <label className="text-xs font-bold text-lapis-600 dark:text-gold-300 inline-flex items-center gap-1 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={isAnonymous}
+                    onChange={(e) => setIsAnonymous(e.target.checked)}
+                    className="accent-lapis-600 rounded"
+                  />
+                  Keep Anonymous
+                </label>
+              </div>
               <input
-                id="kiosk-speaker-name"
+                id="passport-name"
                 type="text"
-                required
-                value={draftName}
+                disabled={isAnonymous}
+                value={isAnonymous ? `Anonymous (${draftDialect})` : draftName}
                 onChange={(e) => setDraftName(e.target.value)}
-                placeholder="e.g., Baba, Yima, Sawa Hanna..."
-                className="w-full px-4 py-3.5 rounded-2xl border-2 border-parchment-300 dark:border-lapis-700 bg-parchment-50 dark:bg-lapis-950 text-lg font-semibold outline-none focus:border-lapis-500"
+                placeholder="e.g., Baba, Yima, Yousif..."
+                className="w-full px-4 py-3 rounded-2xl border border-parchment-300 dark:border-lapis-700 bg-parchment-50 dark:bg-lapis-950 text-base font-semibold outline-none focus:border-lapis-500 disabled:opacity-50 select-text"
               />
             </div>
 
-            {/* Village / Dialect Picker */}
-            <div className="space-y-2">
-              <label className="block text-sm font-bold">
-                Which village or city is your Sureth dialect from?
+            {/* Village / Dialect */}
+            <div className="space-y-1.5">
+              <label className="text-xs font-bold uppercase tracking-wider text-ink-500 dark:text-parchment-300 block">
+                Village / Dialect of Origin
               </label>
-              <div className="flex flex-wrap gap-2">
+              <div className="flex flex-wrap gap-1.5 max-h-36 overflow-y-auto p-1">
                 {VILLAGES.map((v) => (
                   <button
                     key={v}
                     type="button"
                     onClick={() => setDraftDialect(v)}
-                    className={`px-3.5 py-2.5 rounded-xl text-sm font-bold border-2 transition-all ${
+                    className={`px-3 py-2 rounded-xl text-xs sm:text-sm font-bold border-2 transition-all ${
                       draftDialect === v
                         ? 'border-lapis-600 bg-lapis-600 text-white'
                         : 'border-parchment-200 dark:border-lapis-800 bg-parchment-50 dark:bg-lapis-950 text-ink-700 dark:text-parchment-200'
@@ -682,123 +626,104 @@ export default function Kiosk() {
               </div>
             </div>
 
-            {/* Script Preference */}
-            <div className="rounded-2xl bg-parchment-50 dark:bg-lapis-950 border border-parchment-200 dark:border-lapis-800 p-4 flex items-center justify-between gap-4">
+            {/* Age & Fluency */}
+            <div className="grid grid-cols-2 gap-3 text-xs">
               <div>
-                <p className="font-bold text-base">Show East Syriac Script (ܣܘܪܝܬ)?</p>
-                <p className="text-sm text-ink-500 dark:text-parchment-300">
-                  Turn ON if {draftName || 'the speaker'} likes reading Syriac letters alongside English phonetics.
-                </p>
+                <label htmlFor="passport-age" className="font-bold uppercase tracking-wider text-ink-500 dark:text-parchment-300 block mb-1">
+                  Generation / Age
+                </label>
+                <select
+                  id="passport-age"
+                  value={draftAge}
+                  onChange={(e) => setDraftAge(e.target.value as SpeakerLocalizationProfile['ageGroup'])}
+                  className="w-full p-2.5 rounded-xl bg-parchment-50 dark:bg-lapis-950 border border-parchment-300 dark:border-lapis-700 font-semibold"
+                >
+                  <option value="70_plus">70+ (Elder / Pioneer)</option>
+                  <option value="50_69">50–69 (Fluent Parent)</option>
+                  <option value="30_49">30–49 (Younger Gen)</option>
+                  <option value="under_30">Under 30 (Youth)</option>
+                </select>
               </div>
-              <button
-                type="button"
-                role="switch"
-                aria-checked={draftPrefersScript}
-                onClick={() => setDraftPrefersScript((s) => !s)}
-                className={`relative w-14 h-8 rounded-full transition-colors shrink-0 ${
-                  draftPrefersScript ? 'bg-lapis-600 dark:bg-gold-500' : 'bg-parchment-300 dark:bg-lapis-700'
-                }`}
-              >
-                <span
-                  className={`block w-6 h-6 rounded-full bg-white shadow transform transition-transform ${
-                    draftPrefersScript ? 'translate-x-7' : 'translate-x-1'
-                  }`}
-                />
-              </button>
+
+              <div>
+                <label htmlFor="passport-fluency" className="font-bold uppercase tracking-wider text-ink-500 dark:text-parchment-300 block mb-1">
+                  Fluency
+                </label>
+                <select
+                  id="passport-fluency"
+                  value={draftFluency}
+                  onChange={(e) => setDraftFluency(e.target.value as SpeakerLocalizationProfile['fluency'])}
+                  className="w-full p-2.5 rounded-xl bg-parchment-50 dark:bg-lapis-950 border border-parchment-300 dark:border-lapis-700 font-semibold"
+                >
+                  <option value="native">Native / Mother Tongue</option>
+                  <option value="fluent">Fluent Everyday</option>
+                  <option value="heritage">Heritage Learner</option>
+                </select>
+              </div>
             </div>
 
-            {/* Optional Localization Questionnaire (Expandable so elders aren't slowed down) */}
-            <div className="rounded-2xl border border-parchment-200 dark:border-lapis-800 overflow-hidden">
+            {/* Advanced Origins Questionnaire Toggle */}
+            <div className="border border-parchment-200 dark:border-lapis-800 rounded-2xl overflow-hidden text-xs">
               <button
                 type="button"
-                onClick={() => setShowExtraQuestions((x) => !x)}
-                className="w-full px-4 py-3.5 bg-parchment-50 dark:bg-lapis-950 flex items-center justify-between text-sm font-bold text-lapis-700 dark:text-gold-300"
+                onClick={() => setShowAdvancedPassport((s) => !s)}
+                className="w-full py-2.5 px-3 bg-parchment-50 dark:bg-lapis-950 font-bold text-left flex items-center justify-between text-lapis-700 dark:text-gold-300"
               >
-                <span className="inline-flex items-center gap-2">
-                  <SlidersHorizontal className="w-4 h-4" />
-                  Dialect &amp; Localization Questionnaire (Optional · Helps AI Accuracy)
-                </span>
-                <span>{showExtraQuestions ? 'Hide' : 'Open'}</span>
+                <span>+ Specific Village / Upbringing details (Optional)</span>
+                <span>{showAdvancedPassport ? 'Hide' : 'Add'}</span>
               </button>
 
-              {showExtraQuestions && (
-                <div className="p-4 space-y-4 bg-white dark:bg-lapis-900 border-t border-parchment-200 dark:border-lapis-800">
+              {showAdvancedPassport && (
+                <div className="p-3 space-y-2.5 bg-white dark:bg-lapis-900 border-t border-parchment-200 dark:border-lapis-800">
                   <div>
-                    <label htmlFor="q-grewup" className="block text-sm font-bold mb-1">
-                      Where did you grow up speaking Sureth?
+                    <label htmlFor="adv-village" className="font-bold text-ink-500 block mb-1">
+                      Ancestral Family Village
                     </label>
                     <input
-                      id="q-grewup"
-                      type="text"
-                      value={draftGrewUp}
-                      onChange={(e) => setDraftGrewUp(e.target.value)}
-                      placeholder="e.g., Born in Tel Keppe, lived in Baghdad, moved to Detroit/San Diego"
-                      className="w-full px-3.5 py-2.5 rounded-xl bg-parchment-50 dark:bg-lapis-950 border border-parchment-300 dark:border-lapis-700 text-sm outline-none focus:border-lapis-500"
-                    />
-                  </div>
-
-                  <div>
-                    <label htmlFor="q-village" className="block text-sm font-bold mb-1">
-                      Family ancestral village (if different)
-                    </label>
-                    <input
-                      id="q-village"
+                      id="adv-village"
                       type="text"
                       value={draftVillage}
                       onChange={(e) => setDraftVillage(e.target.value)}
-                      placeholder="e.g., Tel Keppe / Alqosh / Manghesh"
-                      className="w-full px-3.5 py-2.5 rounded-xl bg-parchment-50 dark:bg-lapis-950 border border-parchment-300 dark:border-lapis-700 text-sm outline-none focus:border-lapis-500"
+                      placeholder="e.g., Tel Keppe, Alqosh, Manghesh..."
+                      className="w-full p-2 rounded-xl border border-parchment-300 dark:border-lapis-700 bg-parchment-50 dark:bg-lapis-950"
                     />
                   </div>
-
                   <div>
-                    <span className="block text-sm font-bold mb-1.5">
-                      Everyday speaking style
-                    </span>
-                    <div className="grid sm:grid-cols-3 gap-2">
-                      {[
-                        { id: 'pure_village' as const, label: 'Traditional village Sureth' },
-                        { id: 'natural_mix' as const, label: 'Natural everyday mix' },
-                        { id: 'diaspora_mix' as const, label: 'Modern diaspora mix' },
-                      ].map((opt) => (
-                        <button
-                          key={opt.id}
-                          type="button"
-                          onClick={() => setDraftLoanwords(opt.id)}
-                          className={`p-2.5 rounded-xl border-2 text-xs font-bold ${
-                            draftLoanwords === opt.id
-                              ? 'border-lapis-600 bg-lapis-50 dark:bg-lapis-800'
-                              : 'border-parchment-200 dark:border-lapis-800'
-                          }`}
-                        >
-                          {opt.label}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-
-                  <div>
-                    <label htmlFor="q-notes" className="block text-sm font-bold mb-1">
-                      Special dialect or pronunciation notes for the AI
+                    <label htmlFor="adv-grewup" className="font-bold text-ink-500 block mb-1">
+                      Where did they grow up speaking Sureth?
                     </label>
-                    <textarea
-                      id="q-notes"
-                      rows={2}
-                      value={draftNotes}
-                      onChange={(e) => setDraftNotes(e.target.value)}
-                      placeholder="e.g., Soft 'th' sounds, specific Tel Keppe endings, favorite phrases..."
-                      className="w-full px-3.5 py-2.5 rounded-xl bg-parchment-50 dark:bg-lapis-950 border border-parchment-300 dark:border-lapis-700 text-sm outline-none focus:border-lapis-500"
+                    <input
+                      id="adv-grewup"
+                      type="text"
+                      value={draftGrewUp}
+                      onChange={(e) => setDraftGrewUp(e.target.value)}
+                      placeholder="e.g., Baghdad, Mosul, Nineveh Plains..."
+                      className="w-full p-2 rounded-xl border border-parchment-300 dark:border-lapis-700 bg-parchment-50 dark:bg-lapis-950"
                     />
                   </div>
                 </div>
               )}
             </div>
 
+            {/* Ethical Consent */}
+            <label className="flex items-start gap-3 rounded-2xl bg-parchment-50 dark:bg-lapis-950/70 border border-parchment-200 dark:border-lapis-800 p-3.5 text-xs text-ink-700 dark:text-parchment-200 cursor-pointer">
+              <input
+                type="checkbox"
+                required
+                checked={draftConsent}
+                onChange={(e) => setDraftConsent(e.target.checked)}
+                className="mt-0.5 accent-lapis-600 rounded"
+              />
+              <span>
+                <strong>Open Language Preservation Consent:</strong> I agree to donate my recordings to Chaldean World to preserve our language, build open learning resources, and train community AI models.
+              </span>
+            </label>
+
             <button
               type="submit"
-              className="w-full py-4.5 py-4 px-6 rounded-2xl bg-lapis-600 hover:bg-lapis-700 text-white font-bold text-xl shadow-lg transition-all active:scale-[0.99]"
+              className="w-full py-4 px-6 rounded-2xl bg-lapis-600 hover:bg-lapis-700 text-white font-bold text-lg shadow-md active:scale-95 transition-all"
             >
-              Start Recording as {draftName || 'Speaker'} →
+              Start Recording ({draftDialect}) →
             </button>
           </form>
         </main>
@@ -807,315 +732,462 @@ export default function Kiosk() {
   }
 
   // ===========================================================================
-  // SCREEN 2: Full-Screen Mobile Elder Recording Kiosk
+  // SCREEN 2: BITE-SIZED 10-CARD PACK COMPLETED CELEBRATION
   // ===========================================================================
-  const isAlreadyRecorded = recordedSet.has(activeCard.promptId);
-  const secondsText = (elapsedMs / 1000).toFixed(1);
+  if (packFinished) {
+    const nextPackIdx = ELICITATION_PACKS.findIndex((p) => p.id === activePack.id) + 1;
+    const nextPack = ELICITATION_PACKS[nextPackIdx] || ELICITATION_PACKS[0];
 
-  return (
-    <div className="min-h-[100dvh] flex flex-col bg-parchment-50 text-ink-900 dark:bg-lapis-950 dark:text-parchment-50 select-none">
-      {/* Ultra-Clean Top Bar */}
-      <header className="sticky top-0 z-20 bg-white/95 dark:bg-lapis-950/95 backdrop-blur-md border-b border-parchment-200 dark:border-lapis-800 px-3 sm:px-6 py-2.5 pt-safe">
-        <div className="max-w-2xl mx-auto flex items-center justify-between gap-2">
-          {/* Speaker Switcher Pill */}
+    return (
+      <div className="min-h-[100dvh] bg-parchment-50 text-ink-900 dark:bg-lapis-950 dark:text-parchment-50 flex flex-col justify-between p-4 sm:p-6 animate-fade-in select-none">
+        <header className="flex items-center justify-between max-w-md w-full mx-auto pt-safe">
+          <div className="flex items-center gap-2">
+            <img src="/assyrian-star.svg" alt="" className="w-8 h-8" />
+            <span className="font-display font-bold">Chaldean World</span>
+          </div>
           <button
             type="button"
-            onClick={() => setShowSetup(true)}
-            className="inline-flex items-center gap-2 px-3 py-2 rounded-full bg-lapis-50 dark:bg-lapis-900 border border-lapis-200 dark:border-lapis-700 text-sm font-bold text-lapis-700 dark:text-white"
-            title="Switch speaker or edit dialect questionnaire"
+            onClick={() => setPackFinished(false)}
+            className="text-xs font-bold text-ink-500 hover:text-ink-900 dark:hover:text-white"
           >
-            <User className="w-4 h-4 text-lapis-600 dark:text-gold-400" />
-            <span className="truncate max-w-[130px] sm:max-w-none">
+            Review Pack
+          </button>
+        </header>
+
+        <main className="max-w-md w-full mx-auto my-auto text-center space-y-6 py-6">
+          <div className="w-20 h-20 rounded-full bg-gold-100 dark:bg-gold-500/20 text-gold-600 dark:text-gold-400 mx-auto flex items-center justify-center text-4xl shadow-glow">
+            {activePack.emoji}
+          </div>
+
+          <div className="space-y-1.5">
+            <h1 className="font-display text-3xl font-bold text-lapis-700 dark:text-white">
+              Basima Raba, {speaker.speakerName}!
+            </h1>
+            <p className="text-base text-ink-600 dark:text-parchment-200">
+              You just preserved <strong>10 phrases</strong> in authentic <strong>{speaker.dialect}</strong> Sureth!
+            </p>
+          </div>
+
+          {/* Live Community Preservation Impact Card */}
+          <div className="rounded-3xl bg-white dark:bg-lapis-900 border border-parchment-200 dark:border-lapis-800 p-5 shadow-card text-left space-y-3">
+            <p className="text-xs font-extrabold uppercase tracking-wider text-lapis-600 dark:text-gold-400">
+              Community Preservation Counter
+            </p>
+            <div className="grid grid-cols-3 gap-2 text-center">
+              <div className="rounded-2xl bg-parchment-50 dark:bg-lapis-950 p-2.5">
+                <p className="text-xl font-extrabold text-lapis-700 dark:text-white">
+                  {communityStats.totalRecordings}
+                </p>
+                <p className="text-[10px] font-bold text-ink-500 dark:text-parchment-300 uppercase">
+                  Clips Saved
+                </p>
+              </div>
+              <div className="rounded-2xl bg-parchment-50 dark:bg-lapis-950 p-2.5">
+                <p className="text-xl font-extrabold text-gold-600 dark:text-gold-400">
+                  {communityStats.totalVoices}
+                </p>
+                <p className="text-[10px] font-bold text-ink-500 dark:text-parchment-300 uppercase">
+                  Speakers
+                </p>
+              </div>
+              <div className="rounded-2xl bg-parchment-50 dark:bg-lapis-950 p-2.5">
+                <p className="text-xl font-extrabold text-tigris-700 dark:text-tigris-400">
+                  {communityStats.villagesCount}
+                </p>
+                <p className="text-[10px] font-bold text-ink-500 dark:text-parchment-300 uppercase">
+                  Villages
+                </p>
+              </div>
+            </div>
+          </div>
+
+          <div className="space-y-3 pt-2">
+            {/* Share with Family WhatsApp / SMS Button */}
+            <button
+              type="button"
+              onClick={handleShare}
+              className="w-full py-4 px-6 rounded-2xl bg-tigris-600 hover:bg-tigris-700 text-white font-bold text-base shadow-md inline-flex items-center justify-center gap-2 active:scale-95 transition-all"
+            >
+              {copiedShare ? <Check className="w-5 h-5" /> : <Share2 className="w-5 h-5" />}
+              <span>{copiedShare ? 'Copied WhatsApp Link!' : 'Share with Family & Relatives'}</span>
+            </button>
+
+            {/* Next 10-Card Pack */}
+            <button
+              type="button"
+              onClick={() => switchPack(nextPack)}
+              className="w-full py-4 px-6 rounded-2xl bg-lapis-600 hover:bg-lapis-700 text-white font-bold text-base shadow-md inline-flex items-center justify-center gap-2 active:scale-95 transition-all"
+            >
+              <span>Record 10 More: {nextPack.title} ({nextPack.emoji})</span>
+              <ChevronRight className="w-5 h-5" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setPackFinished(false);
+                setShowPackPicker(true);
+              }}
+              className="w-full py-3 px-4 rounded-xl text-sm font-semibold text-ink-500 dark:text-parchment-300 hover:text-ink-900 dark:hover:text-white"
+            >
+              Choose a different 10-prompt pack
+            </button>
+          </div>
+        </main>
+
+        <footer className="max-w-md w-full mx-auto text-center text-xs text-ink-500 dark:text-parchment-300 pb-safe">
+          Saved directly to Chaldean World Cloud for AI training.
+        </footer>
+      </div>
+    );
+  }
+
+  // ===========================================================================
+  // SCREEN 3: PHONE-FIRST ELDER RECORDING KIOSK STAGE
+  // ===========================================================================
+  return (
+    <div className="h-[100dvh] flex flex-col justify-between bg-parchment-50 text-ink-900 dark:bg-lapis-950 dark:text-parchment-50 select-none overflow-hidden overscroll-none">
+      {/* 1. COMPACT TOP HEADER */}
+      <header className="px-3 sm:px-4 py-2 pt-safe bg-white/95 dark:bg-lapis-950/95 border-b border-parchment-200 dark:border-lapis-800 shrink-0">
+        <div className="max-w-md mx-auto flex items-center justify-between gap-2">
+          {/* Speaker Passport Pill */}
+          <button
+            type="button"
+            onClick={() => setShowPassport(true)}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-lapis-50 dark:bg-lapis-900 border border-lapis-200 dark:border-lapis-700 text-xs font-bold text-lapis-700 dark:text-white truncate shrink-0"
+            title="Edit Dialect Passport"
+          >
+            <User className="w-3.5 h-3.5 text-lapis-600 dark:text-gold-400 shrink-0" />
+            <span className="truncate max-w-[110px] sm:max-w-none">
               {speaker.speakerName} · {speaker.dialect}
             </span>
           </button>
 
-          {/* Cloud Status + Utilities */}
-          <div className="flex items-center gap-1.5">
-            {isSupabaseConfigured ? (
-              pendingUploads > 0 ? (
-                <button
-                  type="button"
-                  onClick={handleManualFlush}
-                  disabled={syncingPending}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-gold-100 dark:bg-gold-500/20 text-gold-700 dark:text-gold-300 text-xs font-extrabold"
-                >
-                  {syncingPending ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  ) : (
-                    <Cloud className="w-3.5 h-3.5" />
-                  )}
-                  <span>Sync {pendingUploads}</span>
-                </button>
-              ) : (
-                <span className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full bg-tigris-50 dark:bg-tigris-600/20 text-tigris-700 dark:text-tigris-400 text-xs font-extrabold">
-                  <Cloud className="w-3.5 h-3.5" />
-                  <span className="hidden sm:inline">Cloud Ready</span>
-                  <span>({cloudTotal})</span>
-                </span>
-              )
+          {/* Cloud Sync Status Indicator */}
+          {isSupabaseConfigured ? (
+            pendingUploads > 0 ? (
+              <button
+                type="button"
+                onClick={handleManualFlush}
+                disabled={syncingPending}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-gold-100 dark:bg-gold-500/20 text-gold-700 dark:text-gold-300 text-[11px] font-extrabold shrink-0"
+                title="Tap to upload offline takes now"
+              >
+                {syncingPending ? (
+                  <Loader2 className="w-3 h-3 animate-spin" />
+                ) : (
+                  <Cloud className="w-3 h-3" />
+                )}
+                <span>Sync {pendingUploads}</span>
+              </button>
             ) : (
               <span
-                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full bg-gold-100 dark:bg-gold-500/20 text-gold-700 dark:text-gold-300 text-xs font-bold"
-                title="Connect Supabase in .env.local to sync phone recordings directly to your cloud bucket"
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-full bg-tigris-50 dark:bg-tigris-600/20 text-tigris-700 dark:text-tigris-400 text-[11px] font-extrabold shrink-0"
+                title={`Saved to cloud (${cloudCount} takes)`}
               >
-                <CloudOff className="w-3.5 h-3.5" />
-                <span>Local ({pendingUploads})</span>
+                <Cloud className="w-3 h-3" />
+                <span className="hidden sm:inline">Cloud</span>
+                <span>({cloudCount})</span>
               </span>
-            )}
+            )
+          ) : (
+            <span
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-full bg-gold-100 dark:bg-gold-500/20 text-gold-700 dark:text-gold-300 text-[11px] font-bold shrink-0"
+              title="Saved on device"
+            >
+              <CloudOff className="w-3 h-3" />
+              <span>({pendingUploads})</span>
+            </span>
+          )}
 
+          {/* Mode Switcher Pills (Record / Verify / Atlas) */}
+          <div className="inline-flex rounded-full bg-parchment-100 dark:bg-lapis-900 p-0.5 border border-parchment-200 dark:border-lapis-800 text-[11px] font-bold">
             <button
               type="button"
-              onClick={toggleTheme}
-              aria-label="Toggle theme"
-              className="p-2 rounded-full hover:bg-parchment-100 dark:hover:bg-lapis-900"
+              onClick={() => setView('record')}
+              className={`px-2.5 py-1 rounded-full transition-all ${
+                view === 'record'
+                  ? 'bg-lapis-600 text-white shadow-sm'
+                  : 'text-ink-600 dark:text-parchment-200'
+              }`}
             >
-              {resolvedTheme === 'dark' ? (
-                <Sun className="w-4 h-4 text-gold-400" />
-              ) : (
-                <Moon className="w-4 h-4 text-lapis-600" />
-              )}
+              Record
             </button>
-
-            <Link
-              to="/learn"
-              title="Open Learner App"
-              className="p-2 rounded-full hover:bg-parchment-100 dark:hover:bg-lapis-900 text-ink-600 dark:text-parchment-200"
-              aria-label="Open Learner App"
+            <button
+              type="button"
+              onClick={() => setView('verify')}
+              className={`px-2.5 py-1 rounded-full transition-all ${
+                view === 'verify'
+                  ? 'bg-lapis-600 text-white shadow-sm'
+                  : 'text-ink-600 dark:text-parchment-200'
+              }`}
             >
-              <GraduationCap className="w-5 h-5" />
-            </Link>
+              Verify
+            </button>
+            <button
+              type="button"
+              onClick={() => setView('dialects')}
+              className={`px-2.5 py-1 rounded-full transition-all ${
+                view === 'dialects'
+                  ? 'bg-lapis-600 text-white shadow-sm'
+                  : 'text-ink-600 dark:text-parchment-200'
+              }`}
+            >
+              Atlas
+            </button>
           </div>
+
+          <button
+            type="button"
+            onClick={toggleTheme}
+            aria-label="Toggle theme"
+            className="p-1.5 rounded-full hover:bg-parchment-100 dark:hover:bg-lapis-900 shrink-0"
+          >
+            {resolvedTheme === 'dark' ? <Sun className="w-4 h-4 text-gold-400" /> : <Moon className="w-4 h-4 text-lapis-600" />}
+          </button>
+
+          <Link
+            to="/learn"
+            title="Open Full Learner App"
+            aria-label="Open Full Learner App"
+            className="p-1.5 rounded-full hover:bg-parchment-100 dark:hover:bg-lapis-900 text-ink-600 dark:text-parchment-200 shrink-0"
+          >
+            <GraduationCap className="w-4 h-4" />
+          </Link>
         </div>
       </header>
 
-      {/* Deck Switcher Tabs */}
-      <div className="max-w-2xl w-full mx-auto px-3 sm:px-6 pt-3">
-        <div className="grid grid-cols-3 gap-1.5 p-1.5 rounded-2xl bg-white dark:bg-lapis-900 border border-parchment-200 dark:border-lapis-800 shadow-sm">
-          {[
-            { id: 'words' as const, label: 'Words', icon: BookOpen },
-            { id: 'sentences' as const, label: 'Sentences', icon: ScrollText },
-            { id: 'idioms' as const, label: 'Sayings', icon: MessageSquareQuote },
-          ].map((t) => {
-            const Icon = t.icon;
-            const active = deck === t.id;
-            return (
-              <button
-                key={t.id}
-                type="button"
-                onClick={() => {
-                  resetCardState();
-                  setDeck(t.id);
-                }}
-                className={`py-3 px-2 rounded-xl text-sm sm:text-base font-extrabold inline-flex items-center justify-center gap-1.5 transition-all ${
-                  active
-                    ? 'bg-lapis-600 text-white shadow-sm'
-                    : 'text-ink-600 dark:text-parchment-200 hover:bg-parchment-50 dark:hover:bg-lapis-800'
-                }`}
-              >
-                <Icon className="w-4 h-4 sm:w-5 sm:h-5" />
-                <span>{t.label}</span>
-              </button>
-            );
-          })}
-        </div>
-      </div>
+      {/* VIEW: COMMUNITY VERIFY FEED */}
+      {view === 'verify' && (
+        <section className="flex-1 overflow-y-auto px-4 py-4 max-w-md w-full mx-auto space-y-3">
+          <div className="flex items-center justify-between">
+            <h2 className="font-display text-lg font-bold">Community Listen &amp; Verify</h2>
+            <span className="text-xs text-ink-500 dark:text-parchment-300">
+              {feedItems.length} recent clips
+            </span>
+          </div>
+          <p className="text-xs text-ink-600 dark:text-parchment-200">
+            Listen on your phone and tap 👍 to confirm clear Sureth pronunciation or 🚩 to flag unclear clips.
+          </p>
 
-      {/* Main Prompt Stage */}
-      <main className="flex-1 max-w-2xl w-full mx-auto px-3 sm:px-6 py-4 flex flex-col justify-between gap-4">
-        {deck === 'idioms' ? (
-          /* ===================== SAYINGS, IDIOMS & ORAL HERITAGE ===================== */
-          <div className="space-y-4">
-            <div className="grid grid-cols-2 gap-2">
-              <button
-                type="button"
-                onClick={() => setIdiomSubMode('custom')}
-                className={`py-2.5 px-3 rounded-xl font-bold text-sm border-2 inline-flex items-center justify-center gap-1.5 ${
-                  idiomSubMode === 'custom'
-                    ? 'border-gold-500 bg-gold-50 dark:bg-gold-500/15 text-gold-700 dark:text-gold-300'
-                    : 'border-parchment-200 dark:border-lapis-800 bg-white dark:bg-lapis-900'
-                }`}
-              >
-                <PlusCircle className="w-4 h-4" />
-                <span>Add Dad/Mom Saying</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setIdiomSubMode('prompts')}
-                className={`py-2.5 px-3 rounded-xl font-bold text-sm border-2 inline-flex items-center justify-center gap-1.5 ${
-                  idiomSubMode === 'prompts'
-                    ? 'border-gold-500 bg-gold-50 dark:bg-gold-500/15 text-gold-700 dark:text-gold-300'
-                    : 'border-parchment-200 dark:border-lapis-800 bg-white dark:bg-lapis-900'
-                }`}
-              >
-                <Sparkles className="w-4 h-4" />
-                <span>Memory Prompts ({idiomAndHeritagePrompts.length})</span>
-              </button>
+          {feedLoading ? (
+            <div className="py-12 text-center text-ink-500 font-semibold animate-pulse-soft">
+              Loading fresh community clips...
             </div>
+          ) : feedItems.length === 0 ? (
+            <div className="rounded-3xl bg-white dark:bg-lapis-900 border border-dashed border-parchment-300 dark:border-lapis-700 p-8 text-center text-sm text-ink-500">
+              No clips uploaded yet—switch to <strong>Record</strong> and submit the first take!
+            </div>
+          ) : (
+            feedItems.map((item) => {
+              const voted = votedIds.has(item.id);
+              return (
+                <article
+                  key={item.id}
+                  className="rounded-2xl bg-white dark:bg-lapis-900 border border-parchment-200 dark:border-lapis-800 p-4 shadow-sm space-y-2.5"
+                >
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-extrabold px-2.5 py-0.5 rounded-full bg-lapis-50 dark:bg-lapis-800 text-lapis-700 dark:text-gold-300">
+                      {item.dialect || 'Tel Keppe'}
+                    </span>
+                    <span className="text-ink-500 dark:text-parchment-300 font-medium">
+                      by {item.speaker_name}
+                    </span>
+                  </div>
 
-            {idiomSubMode === 'custom' ? (
-              <div className="rounded-3xl bg-white dark:bg-lapis-900 border-2 border-gold-300 dark:border-gold-500/40 p-5 sm:p-6 shadow-card space-y-3.5 select-text">
-                <div>
-                  <span className="text-xs font-extrabold uppercase tracking-wider text-gold-700 dark:text-gold-400">
-                    Old Sayings · Mathle (ܡܬܠܐ) · Figures of Speech
-                  </span>
-                  <h1 className="font-display text-2xl font-bold mt-0.5">
-                    Capture a Chaldean Saying
-                  </h1>
-                  <p className="text-sm text-ink-500 dark:text-parchment-300 mt-0.5">
-                    Just hold/tap the mic below and let {speaker.speakerName} say the expression in Sureth AND explain what it means! Optional notes below help localize the AI.
-                  </p>
-                </div>
+                  <div>
+                    <p className="font-bold text-base text-ink-900 dark:text-white">
+                      &ldquo;{item.english_text}&rdquo;
+                    </p>
+                    {item.addressee_context && (
+                      <span className="text-[11px] font-bold text-gold-700 dark:text-gold-400">
+                        {item.addressee_context}
+                      </span>
+                    )}
+                  </div>
 
-                <div className="grid sm:grid-cols-2 gap-3">
-                  <input
-                    type="text"
-                    value={idiomTitle}
-                    onChange={(e) => setIdiomTitle(e.target.value)}
-                    placeholder="Short label (e.g., Saying about patience)"
-                    className="px-3.5 py-2.5 rounded-xl bg-parchment-50 dark:bg-lapis-950 border border-parchment-300 dark:border-lapis-700 text-sm outline-none focus:border-lapis-500"
-                  />
-                  <input
-                    type="text"
-                    value={idiomSureth}
-                    onChange={(e) => setIdiomSureth(e.target.value)}
-                    placeholder="Sureth words (optional phonetics)"
-                    className="px-3.5 py-2.5 rounded-xl bg-parchment-50 dark:bg-lapis-950 border border-parchment-300 dark:border-lapis-700 text-sm outline-none focus:border-lapis-500"
-                  />
-                </div>
+                  <audio src={item.public_url} controls className="w-full h-9" />
 
-                <input
-                  type="text"
-                  value={idiomLiteral}
-                  onChange={(e) => setIdiomLiteral(e.target.value)}
-                  placeholder="Literal English (e.g., 'The fox couldn't reach the grapes')"
-                  className="w-full px-3.5 py-2.5 rounded-xl bg-parchment-50 dark:bg-lapis-950 border border-parchment-300 dark:border-lapis-700 text-sm outline-none focus:border-lapis-500"
-                />
+                  <div className="flex items-center justify-between pt-1">
+                    <button
+                      type="button"
+                      disabled={voted}
+                      onClick={() => handleVote(item.id, 'up')}
+                      className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition-colors ${
+                        voted
+                          ? 'bg-tigris-100 text-tigris-700 dark:bg-tigris-600/30 dark:text-tigris-300'
+                          : 'bg-tigris-50 dark:bg-tigris-600/15 text-tigris-700 dark:text-tigris-300 hover:bg-tigris-100'
+                      }`}
+                    >
+                      <ThumbsUp className="w-3.5 h-3.5" />
+                      <span>Clear &amp; Accurate ({item.upvotes})</span>
+                    </button>
 
-                <div className="grid sm:grid-cols-2 gap-3">
-                  <input
-                    type="text"
-                    value={idiomMeaning}
-                    onChange={(e) => setIdiomMeaning(e.target.value)}
-                    placeholder="What it REALLY means"
-                    className="px-3.5 py-2.5 rounded-xl bg-parchment-50 dark:bg-lapis-950 border border-parchment-300 dark:border-lapis-700 text-sm outline-none focus:border-lapis-500"
-                  />
-                  <input
-                    type="text"
-                    value={idiomWhen}
-                    onChange={(e) => setIdiomWhen(e.target.value)}
-                    placeholder="When do elders say this?"
-                    className="px-3.5 py-2.5 rounded-xl bg-parchment-50 dark:bg-lapis-950 border border-parchment-300 dark:border-lapis-700 text-sm outline-none focus:border-lapis-500"
-                  />
-                </div>
+                    <button
+                      type="button"
+                      disabled={voted}
+                      onClick={() => handleVote(item.id, 'flag')}
+                      className="p-1.5 rounded-lg text-ink-500 hover:text-red-600 text-xs"
+                      title="Flag clip"
+                      aria-label="Flag recording"
+                    >
+                      <Flag className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </article>
+              );
+            })
+          )}
+        </section>
+      )}
+
+      {/* VIEW: LIVING DIALECT ATLAS */}
+      {view === 'dialects' && (
+        <section className="flex-1 overflow-y-auto px-4 py-4 max-w-md w-full mx-auto space-y-3">
+          <div>
+            <h2 className="font-display text-lg font-bold flex items-center gap-1.5">
+              <MapPin className="w-4 h-4 text-gold-600" /> Living Dialect Atlas
+            </h2>
+            <p className="text-xs text-ink-600 dark:text-parchment-200 mt-0.5">
+              Compare how different Chaldean villages pronounce the same phrase side-by-side.
+            </p>
+          </div>
+
+          <div>
+            <label htmlFor="atlas-phrase-select" className="block text-xs font-bold uppercase tracking-wider text-ink-500 mb-1">
+              Select English Phrase
+            </label>
+            <select
+              id="atlas-phrase-select"
+              value={atlasPromptId}
+              onChange={(e) => setAtlasPromptId(e.target.value)}
+              className="w-full p-2.5 rounded-xl bg-white dark:bg-lapis-900 border border-parchment-300 dark:border-lapis-700 text-sm font-semibold"
+            >
+              {ELICITATION_PACKS.flatMap((p) => p.prompts).map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.englishPrompt} {p.contextTag ? `(${p.contextTag})` : ''}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="space-y-2 pt-2">
+            {atlasRecordings.length === 0 ? (
+              <div className="rounded-2xl bg-white dark:bg-lapis-900 border border-dashed border-parchment-300 dark:border-lapis-700 p-6 text-center text-sm text-ink-500">
+                No takes recorded for this phrase yet—switch to <strong>Record</strong> and submit the first one!
               </div>
             ) : (
-              <div className="rounded-3xl bg-white dark:bg-lapis-900 border-2 border-parchment-200 dark:border-lapis-800 p-6 sm:p-8 shadow-card space-y-4">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-xs font-extrabold uppercase tracking-wider px-3 py-1 rounded-full bg-gold-100 dark:bg-gold-500/20 text-gold-700 dark:text-gold-300">
-                    {activeCard.badge} · {idiomPromptIdx + 1}/{idiomAndHeritagePrompts.length}
-                  </span>
-                  {isAlreadyRecorded && (
-                    <span className="inline-flex items-center gap-1 text-xs font-extrabold text-tigris-700 dark:text-tigris-400">
-                      <CheckCircle2 className="w-4 h-4" /> Recorded
+              atlasRecordings.map((rec) => (
+                <div
+                  key={rec.id}
+                  className="rounded-2xl bg-white dark:bg-lapis-900 border border-parchment-200 dark:border-lapis-800 p-3.5 shadow-sm space-y-2"
+                >
+                  <div className="flex items-center justify-between">
+                    <span className="font-extrabold text-xs px-2.5 py-0.5 rounded-full bg-gold-100 dark:bg-gold-500/20 text-gold-700 dark:text-gold-300">
+                      {rec.dialect}
                     </span>
-                  )}
+                    <span className="text-xs text-ink-500 dark:text-parchment-300">
+                      {rec.speaker_name}
+                    </span>
+                  </div>
+                  <audio src={rec.public_url} controls className="w-full h-8" />
                 </div>
+              ))
+            )}
+          </div>
+        </section>
+      )}
 
-                <h1 className="font-display text-2xl sm:text-3xl font-bold text-lapis-700 dark:text-white">
-                  {currentIdiomPrompt.title}
-                </h1>
-                <p className="text-lg sm:text-xl font-medium text-ink-800 dark:text-parchment-100 leading-relaxed">
-                  {currentIdiomPrompt.promptQuestion}
-                </p>
-                {currentIdiomPrompt.hintSureth && (
-                  <p className="text-sm text-ink-500 dark:text-parchment-300 bg-parchment-50 dark:bg-lapis-950 rounded-xl p-3">
-                    💡 {currentIdiomPrompt.hintSureth}
-                  </p>
-                )}
-                {currentIdiomPrompt.hintMeaning && (
-                  <p className="text-sm font-semibold text-lapis-700 dark:text-gold-300">
-                    {currentIdiomPrompt.hintMeaning}
-                  </p>
-                )}
+      {/* VIEW: MAIN PHONE RECORDING STAGE (DEFAULT) */}
+      {view === 'record' && (
+        <>
+          {/* Pack Selector Button & Progress Tracker */}
+          <div className="px-4 pt-2 max-w-md w-full mx-auto shrink-0">
+            <button
+              type="button"
+              onClick={() => setShowPackPicker((p) => !p)}
+              className="w-full py-2 px-3 rounded-2xl bg-white dark:bg-lapis-900 border border-parchment-200 dark:border-lapis-800 flex items-center justify-between text-xs font-bold shadow-sm"
+            >
+              <span className="inline-flex items-center gap-1.5 truncate">
+                <span>{activePack.emoji}</span>
+                <span className="truncate">{activePack.title}</span>
+              </span>
+              <span className="text-lapis-600 dark:text-gold-400 shrink-0">
+                {promptIdx + 1} of 10 ({recordedInPackCount}/10 saved) ▾
+              </span>
+            </button>
+
+            {/* Pack Picker Dropdown */}
+            {showPackPicker && (
+              <div className="mt-1 p-2 rounded-2xl bg-white dark:bg-lapis-900 border border-parchment-200 dark:border-lapis-800 shadow-xl space-y-1 z-30">
+                {ELICITATION_PACKS.map((pack) => (
+                  <button
+                    key={pack.id}
+                    type="button"
+                    onClick={() => switchPack(pack)}
+                    className={`w-full text-left px-3 py-2 rounded-xl text-xs font-bold flex items-center justify-between transition-colors ${
+                      activePack.id === pack.id
+                        ? 'bg-lapis-600 text-white'
+                        : 'hover:bg-parchment-50 dark:hover:bg-lapis-800'
+                    }`}
+                  >
+                    <span>
+                      {pack.emoji} {pack.title}
+                    </span>
+                    <span className="text-[11px] opacity-80">10 prompts</span>
+                  </button>
+                ))}
               </div>
             )}
           </div>
-        ) : (
-          /* ===================== GIANT ELDER WORD / SENTENCE CARD ===================== */
-          <div className="rounded-3xl bg-white dark:bg-lapis-900 border-2 border-parchment-200 dark:border-lapis-800 p-6 sm:p-9 shadow-card flex flex-col justify-between min-h-[290px] sm:min-h-[340px]">
-            {/* Card Meta Row */}
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-xs sm:text-sm font-extrabold uppercase tracking-wider px-3 py-1 rounded-full bg-lapis-50 dark:bg-lapis-800 text-lapis-700 dark:text-gold-300">
-                {activeCard.badge} · {activeCard.index + 1} / {activeCard.total}
-              </span>
 
-              <div className="flex items-center gap-2">
-                {isAlreadyRecorded && (
-                  <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-tigris-50 dark:bg-tigris-600/20 text-tigris-700 dark:text-tigris-400 text-xs font-extrabold">
-                    <CheckCircle2 className="w-4 h-4" /> Saved
+          {/* 2. CENTER STAGE: STRICTLY ENGLISH PROMPT + CONTEXT PILL (NO PRE-WRITTEN SURETH) */}
+          <main className="flex-1 px-4 py-2 max-w-md w-full mx-auto flex flex-col justify-center">
+            <div className="rounded-3xl bg-white dark:bg-lapis-900 border-2 border-parchment-200 dark:border-lapis-800 p-6 sm:p-7 shadow-card flex flex-col justify-between min-h-[220px]">
+              {/* Context Tag Header */}
+              <div className="flex items-center justify-between gap-2">
+                {currentPrompt.contextTag ? (
+                  <span className="text-xs font-extrabold uppercase tracking-wider px-3 py-1 rounded-full bg-gold-100 dark:bg-gold-500/25 text-gold-700 dark:text-gold-300">
+                    {currentPrompt.contextTag}
+                  </span>
+                ) : (
+                  <span className="text-xs font-extrabold uppercase tracking-wider px-2.5 py-0.5 rounded-full bg-parchment-100 dark:bg-lapis-800 text-ink-500 dark:text-parchment-300">
+                    Prompt {promptIdx + 1} of 10
                   </span>
                 )}
-                <button
-                  type="button"
-                  onClick={() => setShowScriptOnCard((s) => !s)}
-                  className={`px-2.5 py-1 rounded-full text-xs font-bold border ${
-                    showScriptOnCard
-                      ? 'bg-gold-100 text-gold-700 border-gold-300 dark:bg-gold-500/20 dark:text-gold-300'
-                      : 'border-parchment-200 dark:border-lapis-700 text-ink-500 dark:text-parchment-300'
-                  }`}
-                >
-                  <span className="syriac-text text-sm" lang="syr">ܣܘܪܝܬ</span>
-                </button>
+
+                {isRecordedCurrent && (
+                  <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-tigris-50 dark:bg-tigris-600/20 text-tigris-700 dark:text-tigris-400 text-xs font-extrabold">
+                    <CheckCircle2 className="w-3.5 h-3.5" /> Saved
+                  </span>
+                )}
               </div>
-            </div>
 
-            {/* Huge Legible Prompt */}
-            <div className="text-center py-4 space-y-2.5">
-              <p className="text-lg sm:text-xl font-bold text-ink-500 dark:text-parchment-300">
-                &ldquo;{activeCard.english}&rdquo;
-              </p>
-
-              <h1
-                className={`font-display font-bold text-ink-900 dark:text-white leading-tight break-words ${
-                  deck === 'words'
-                    ? 'text-4xl sm:text-6xl'
-                    : 'text-2xl sm:text-4xl'
-                }`}
-              >
-                {customTranscript || activeCard.sureth}
-              </h1>
-
-              {activeCard.phonetic && !customTranscript && (
-                <p className="text-xl sm:text-2xl font-medium text-lapis-600 dark:text-lapis-300">
-                  {activeCard.phonetic}
+              {/* Huge English Prompt (Elicitation) */}
+              <div className="text-center py-4 space-y-2">
+                <p className="text-xs font-bold uppercase tracking-wider text-ink-500 dark:text-parchment-300">
+                  How do you say in {speaker.dialect}?
                 </p>
-              )}
+                <h1 className="font-display text-3xl sm:text-4xl font-extrabold text-ink-900 dark:text-white leading-tight">
+                  &ldquo;{currentPrompt.englishPrompt}&rdquo;
+                </h1>
+                {currentPrompt.helpTip && (
+                  <p className="text-xs sm:text-sm text-ink-500 dark:text-parchment-300 max-w-xs mx-auto">
+                    💡 {currentPrompt.helpTip}
+                  </p>
+                )}
+              </div>
 
-              {showScriptOnCard && activeCard.script && (
-                <p
-                  className="syriac-text text-3xl sm:text-5xl text-gold-700 dark:text-gold-300 pt-1"
-                  lang="syr"
-                >
-                  {activeCard.script}
-                </p>
-              )}
-            </div>
-
-            {/* Optional Local Dialect Correction Toggle */}
-            <div className="pt-3 border-t border-parchment-100 dark:border-lapis-800 flex flex-col gap-2">
-              <div className="flex items-center justify-between text-xs font-semibold text-ink-500 dark:text-parchment-300">
+              {/* Optional Spelling (Collapsed by Default) */}
+              <div className="pt-2 border-t border-parchment-100 dark:border-lapis-800 flex items-center justify-between text-xs font-semibold text-ink-500 dark:text-parchment-300">
                 <button
                   type="button"
-                  onClick={() => setShowDialectEdit((e) => !e)}
-                  className="text-lapis-600 dark:text-gold-300 hover:underline font-bold"
+                  onClick={() => setShowSpellingInput((s) => !s)}
+                  className="text-lapis-600 dark:text-gold-300 font-bold hover:underline"
                 >
-                  {showDialectEdit
-                    ? 'Close dialect note'
-                    : `Say it differently in ${speaker.dialect}? Edit spelling`}
+                  {showSpellingInput ? 'Hide spelling note' : '+ Add how you spell it (optional)'}
                 </button>
-
-                <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                <label className="inline-flex items-center gap-1 cursor-pointer">
                   <input
                     type="checkbox"
                     checked={autoAdvance}
@@ -1126,169 +1198,147 @@ export default function Kiosk() {
                 </label>
               </div>
 
-              {showDialectEdit && (
+              {showSpellingInput && (
                 <input
                   type="text"
-                  value={customTranscript}
-                  onChange={(e) => setCustomTranscript(e.target.value)}
-                  placeholder={`Type how ${speaker.speakerName} actually says it in ${speaker.dialect}...`}
-                  className="w-full px-3.5 py-2.5 rounded-xl bg-parchment-50 dark:bg-lapis-950 border border-lapis-300 dark:border-lapis-700 text-sm font-semibold outline-none select-text"
+                  value={optionalSpelling}
+                  onChange={(e) => setOptionalSpelling(e.target.value)}
+                  placeholder="Type your dialect phonetics (e.g., Ramsha Taba / Brikh Ramsha)..."
+                  className="mt-2 w-full px-3 py-2 rounded-xl bg-parchment-50 dark:bg-lapis-950 border border-lapis-300 dark:border-lapis-700 text-sm font-semibold outline-none select-text"
                 />
               )}
             </div>
-          </div>
-        )}
 
-        {/* Last Recording Playback & Cloud Confirmation */}
-        {(lastTake || micError) && (
-          <div className="space-y-2">
+            {/* Error or Last Take Notification */}
             {micError && (
               <div
                 role="alert"
-                className="rounded-2xl bg-red-50 dark:bg-red-950/60 border border-red-300 dark:border-red-800 px-4 py-3 text-sm font-semibold text-red-700 dark:text-red-200 text-center"
+                className="mt-2 rounded-2xl bg-red-50 dark:bg-red-950/60 border border-red-300 dark:border-red-800 p-2.5 text-xs font-semibold text-red-700 dark:text-red-200 text-center"
               >
                 {micError}
               </div>
             )}
+          </main>
 
-            {lastTake && (
-              <div className="rounded-2xl bg-white dark:bg-lapis-900 border border-parchment-200 dark:border-lapis-800 px-4 py-3 flex items-center justify-between gap-3 shadow-sm">
-                <div className="min-w-0">
-                  <p className="text-xs font-extrabold uppercase tracking-wider flex items-center gap-1.5 text-tigris-700 dark:text-tigris-400">
-                    <CheckCircle2 className="w-4 h-4 shrink-0" />
-                    <span>
-                      {lastTake.synced
-                        ? 'Uploaded to Cloud!'
-                        : isSupabaseConfigured
-                          ? 'Saved on Phone (will sync when online)'
-                          : 'Saved on Device (connect Supabase for cloud)'}
-                    </span>
-                  </p>
-                  <p className="text-xs text-ink-500 dark:text-parchment-300 truncate mt-0.5">
-                    {lastTake.label}
-                  </p>
+          {/* 3. BOTTOM THUMB ZONE (FIXED `100dvh` NO-SCROLL LAYOUT) */}
+          <footer className="px-4 pb-4 pb-safe bg-white/95 dark:bg-lapis-950/95 border-t border-parchment-200 dark:border-lapis-800 shrink-0">
+            <div className="max-w-md mx-auto space-y-2 pt-2">
+              {/* Mic Status & Timer */}
+              <div className="text-center h-6 flex items-center justify-center">
+                {uploading ? (
+                  <span className="text-xs font-extrabold text-lapis-600 dark:text-gold-300 inline-flex items-center gap-1">
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" /> Uploading take...
+                  </span>
+                ) : isRecording ? (
+                  <span className="text-sm font-extrabold text-red-600 dark:text-red-400 inline-flex items-center gap-1.5">
+                    <Volume2 className="w-4 h-4 animate-pulse" />
+                    <span>Listening ({secondsText}s) · {tapModeActive ? 'Tap mic to stop' : 'Release when done'}</span>
+                  </span>
+                ) : lastTake ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const a = new Audio(lastTake.url);
+                      a.play().catch(() => {});
+                    }}
+                    className="text-xs font-bold text-tigris-700 dark:text-tigris-400 inline-flex items-center gap-1 hover:underline"
+                  >
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    <span>Saved! Tap to replay</span>
+                  </button>
+                ) : (
+                  <span className="text-xs font-bold text-ink-500 dark:text-parchment-300">
+                    Hold while speaking · or tap once to start/stop
+                  </span>
+                )}
+              </div>
+
+              {/* Giant Mobile Controls */}
+              <div className="flex items-center justify-between gap-4">
+                {/* Back Button */}
+                <button
+                  type="button"
+                  disabled={promptIdx === 0}
+                  onClick={() => {
+                    setPromptIdx((i) => Math.max(0, i - 1));
+                    setOptionalSpelling('');
+                  }}
+                  aria-label="Previous prompt"
+                  className="w-16 h-16 rounded-2xl bg-parchment-100 dark:bg-lapis-900 border-2 border-parchment-300 dark:border-lapis-700 hover:border-lapis-500 disabled:opacity-30 flex flex-col items-center justify-center active:scale-95 transition-all"
+                >
+                  <ChevronLeft className="w-6 h-6" />
+                  <span className="text-[10px] font-bold">Back</span>
+                </button>
+
+                {/* Giant Reactive Mic Button */}
+                <div className="relative flex items-center justify-center">
+                  {isRecording && (
+                    <span
+                      aria-hidden="true"
+                      className="absolute rounded-full bg-red-500/25 transition-transform duration-75 pointer-events-none"
+                      style={{
+                        width: '116px',
+                        height: '116px',
+                        transform: `scale(${1.05 + voiceLevel * 0.45})`,
+                      }}
+                    />
+                  )}
+
+                  <button
+                    type="button"
+                    disabled={uploading}
+                    onPointerDown={handleMicDown}
+                    onPointerUp={handleMicUp}
+                    onContextMenu={(e) => e.preventDefault()}
+                    aria-label={isRecording ? 'Stop recording' : 'Hold or tap to speak in Sureth'}
+                    className={`relative z-10 w-24 h-24 sm:w-28 sm:h-28 rounded-full flex flex-col items-center justify-center text-white font-extrabold shadow-2xl transition-all touch-none active:scale-95 ${
+                      isRecording
+                        ? 'bg-red-600 ring-4 ring-red-400'
+                        : uploading
+                          ? 'bg-lapis-500 opacity-70'
+                          : 'bg-gradient-to-br from-flame-500 to-flame-600 hover:from-flame-600 ring-4 ring-flame-400/25'
+                    }`}
+                  >
+                    {uploading ? (
+                      <Loader2 className="w-8 h-8 animate-spin" />
+                    ) : isRecording ? (
+                      <>
+                        <Square className="w-7 h-7 fill-current mb-0.5" />
+                        <span className="text-[11px] uppercase tracking-wider">Stop</span>
+                      </>
+                    ) : (
+                      <>
+                        <Mic className="w-9 h-9 mb-0.5" />
+                        <span className="text-[11px] uppercase tracking-wider">Speak</span>
+                      </>
+                    )}
+                  </button>
                 </div>
 
+                {/* Skip / Next Button */}
                 <button
                   type="button"
                   onClick={() => {
-                    const a = new Audio(lastTake.url);
-                    a.play().catch(() => {});
+                    setOptionalSpelling('');
+                    if (promptIdx < activePack.prompts.length - 1) {
+                      setPromptIdx((i) => i + 1);
+                    } else {
+                      setPackFinished(true);
+                    }
                   }}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-lapis-50 dark:bg-lapis-800 text-lapis-700 dark:text-gold-300 text-xs font-bold shrink-0"
+                  aria-label="Next or skip prompt"
+                  className="w-16 h-16 rounded-2xl bg-parchment-100 dark:bg-lapis-900 border-2 border-parchment-300 dark:border-lapis-700 hover:border-lapis-500 flex flex-col items-center justify-center active:scale-95 transition-all"
                 >
-                  <Play className="w-3.5 h-3.5 fill-current" />
-                  Replay
+                  <ChevronRight className="w-6 h-6" />
+                  <span className="text-[10px] font-bold">
+                    {isRecordedCurrent ? 'Next' : 'Skip'}
+                  </span>
                 </button>
               </div>
-            )}
-          </div>
-        )}
-
-        {/* ===================== GIANT ELDER MIC DOCK ===================== */}
-        <div className="pb-4 pb-safe">
-          <div className="text-center mb-3">
-            {uploading ? (
-              <p className="text-sm font-extrabold text-lapis-600 dark:text-gold-300 inline-flex items-center gap-1.5">
-                <Loader2 className="w-4 h-4 animate-spin" />
-                Saving to Cloud...
-              </p>
-            ) : isRecording ? (
-              <p className="text-base font-extrabold text-red-600 dark:text-red-400 inline-flex items-center gap-2">
-                <Volume2 className="w-5 h-5 animate-pulse" />
-                <span>
-                  Listening ({secondsText}s) — {tapModeActive ? 'Tap mic when done' : 'Release when done'}
-                </span>
-              </p>
-            ) : (
-              <p className="text-sm sm:text-base font-bold text-ink-600 dark:text-parchment-200">
-                Hold mic while speaking — or tap once to start &amp; tap to stop
-              </p>
-            )}
-          </div>
-
-          <div className="flex items-center justify-between gap-4 max-w-md mx-auto">
-            {/* Giant Back Button */}
-            <button
-              type="button"
-              disabled={deck === 'idioms' && idiomSubMode === 'custom'}
-              onClick={goPrev}
-              aria-label="Previous card"
-              className="w-16 h-16 sm:w-18 sm:h-18 rounded-2xl bg-white dark:bg-lapis-900 border-2 border-parchment-300 dark:border-lapis-700 hover:border-lapis-500 disabled:opacity-30 flex flex-col items-center justify-center shadow-sm active:scale-95 transition-all"
-            >
-              <ChevronLeft className="w-7 h-7" />
-              <span className="text-[11px] font-bold">Back</span>
-            </button>
-
-            {/* Giant Reactive Mic Button */}
-            <div className="relative flex items-center justify-center">
-              {/* Live Voice Ring */}
-              {isRecording && (
-                <span
-                  aria-hidden="true"
-                  className="absolute rounded-full bg-red-500/25 transition-transform duration-75 pointer-events-none"
-                  style={{
-                    width: '124px',
-                    height: '124px',
-                    transform: `scale(${1.08 + voiceLevel * 0.45})`,
-                  }}
-                />
-              )}
-
-              <button
-                type="button"
-                disabled={uploading}
-                onPointerDown={handleMicPointerDown}
-                onPointerUp={handleMicPointerUp}
-                onContextMenu={(e) => e.preventDefault()}
-                aria-label={isRecording ? 'Stop recording' : 'Hold or tap to record voice'}
-                className={`relative z-10 w-28 h-28 sm:w-32 sm:h-32 rounded-full flex flex-col items-center justify-center text-white font-extrabold shadow-2xl transition-all touch-none ${
-                  isRecording
-                    ? 'bg-red-600 scale-105 ring-4 ring-red-300 dark:ring-red-500/50'
-                    : uploading
-                      ? 'bg-lapis-500 opacity-75'
-                      : 'bg-gradient-to-br from-flame-500 to-flame-600 hover:from-flame-600 hover:to-flame-600 active:scale-95 ring-4 ring-flame-400/25'
-                }`}
-              >
-                {uploading ? (
-                  <Loader2 className="w-10 h-10 animate-spin" />
-                ) : isRecording ? (
-                  <>
-                    <Square className="w-9 h-9 fill-current mb-1" />
-                    <span className="text-xs uppercase tracking-wider">Stop</span>
-                  </>
-                ) : (
-                  <>
-                    <Mic className="w-11 h-11 mb-1" />
-                    <span className="text-xs uppercase tracking-wider">Speak</span>
-                  </>
-                )}
-              </button>
             </div>
-
-            {/* Giant Next / Skip Button */}
-            <button
-              type="button"
-              disabled={deck === 'idioms' && idiomSubMode === 'custom'}
-              onClick={goNext}
-              aria-label="Next card"
-              className="w-16 h-16 sm:w-18 sm:h-18 rounded-2xl bg-white dark:bg-lapis-900 border-2 border-parchment-300 dark:border-lapis-700 hover:border-lapis-500 disabled:opacity-30 flex flex-col items-center justify-center shadow-sm active:scale-95 transition-all"
-            >
-              <ChevronRight className="w-7 h-7" />
-              <span className="text-[11px] font-bold">
-                {isAlreadyRecorded ? 'Next' : 'Skip'}
-              </span>
-            </button>
-          </div>
-
-          {isAlreadyRecorded && !isRecording && deck !== 'idioms' && (
-            <p className="text-center text-xs text-ink-500 dark:text-parchment-300 mt-3 inline-flex items-center justify-center gap-1 w-full">
-              <RotateCcw className="w-3.5 h-3.5" />
-              Press Speak again anytime to record a second take
-            </p>
-          )}
-        </div>
-      </main>
+          </footer>
+        </>
+      )}
     </div>
   );
 }
