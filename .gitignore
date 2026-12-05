@@ -16,10 +16,5 @@ voice-lab/raw_audio/
 voice-lab/dataset/
 voice-lab/data/
 voice-lab/checkpoints/
-
-
-
-
-
-
-
+supabase/.temp/
+.vercel
